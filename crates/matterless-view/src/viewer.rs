@@ -93,6 +93,39 @@ struct Text {
     colours: crate::highlight::Colours,
 }
 
+/// A markdown file as a page to read: its HTML in a sheet styled for reading,
+/// light or dark as the system is.
+fn markdown_page(source: &str) -> String {
+    const STYLE: &str = "
+:root { color-scheme: light dark; --ink: #1f2328; --soft: #59636e; --ground: #ffffff;
+  --raised: #f6f8fa; --rule: #d1d9e0; --link: #0969da; }
+@media (prefers-color-scheme: dark) { :root { --ink: #d1d7e0; --soft: #9198a1;
+  --ground: #1e2228; --raised: #282d35; --rule: #3d444d; --link: #4493f8; } }
+html { background: var(--ground); }
+body { color: var(--ink); font: 15px/1.6 'Segoe UI', system-ui, sans-serif;
+  max-width: 880px; margin: 0 auto; padding: 24px 32px 48px; }
+h1, h2 { border-bottom: 1px solid var(--rule); padding-bottom: .3em; }
+h1, h2, h3, h4, h5, h6 { margin: 1.4em 0 .6em; line-height: 1.25; }
+a { color: var(--link); text-decoration: none; } a:hover { text-decoration: underline; }
+code, pre { font-family: 'Cascadia Mono', Consolas, monospace; font-size: 13px; }
+code { background: var(--raised); padding: .15em .35em; border-radius: 4px; }
+pre { background: var(--raised); padding: 12px 16px; border-radius: 6px; overflow: auto; }
+pre code { background: none; padding: 0; }
+blockquote { margin: 0; padding: 0 1em; color: var(--soft); border-left: 4px solid var(--rule); }
+table { border-collapse: collapse; margin: 1em 0; display: block; overflow: auto; }
+th, td { border: 1px solid var(--rule); padding: 6px 13px; }
+tr:nth-child(2n) { background: var(--raised); }
+img { max-width: 100%; }
+hr { border: 0; border-top: 1px solid var(--rule); margin: 1.5em 0; }
+li > input[type=checkbox] { margin-right: .4em; }
+";
+    format!(
+        "<!doctype html><html><head><meta charset=\"utf-8\"><style>{STYLE}</style></head>\
+         <body>{}</body></html>",
+        matterless_render::markdown::to_html(source)
+    )
+}
+
 /// A file's text as the lines the viewer draws: tabs as four spaces, no
 /// carriage returns, and no other control character left to draw as nothing.
 pub fn lines_of(text: &str) -> Vec<String> {
@@ -427,11 +460,23 @@ impl Viewer {
         Some(Did::Turn(one))
     }
 
-    /// Whether the one showing is an HTML file, which can be shown as a page.
+    /// Whether the one showing can be shown as a page: an HTML file as it is,
+    /// and a markdown file as what it renders to.
     fn html(&self) -> bool {
         self.current().is_some_and(|one| {
             let name = one.name.to_ascii_lowercase();
-            one.text && (name.ends_with(".html") || name.ends_with(".htm"))
+            one.text
+                && [".html", ".htm", ".md", ".markdown"]
+                    .iter()
+                    .any(|end| name.ends_with(end))
+        })
+    }
+
+    /// Whether the one showing is markdown, whose page has to be made.
+    fn markdown(&self) -> bool {
+        self.current().is_some_and(|one| {
+            let name = one.name.to_ascii_lowercase();
+            name.ends_with(".md") || name.ends_with(".markdown")
         })
     }
 
@@ -443,9 +488,13 @@ impl Viewer {
             return None;
         }
         let text = self.reading()?;
+        let source = text.lines.join("\n");
         Some((
             text.file_id.clone(),
-            text.lines.join("\n"),
+            match self.markdown() {
+                true => markdown_page(&source),
+                false => source,
+            },
             self.text_rect(window),
         ))
     }
@@ -1270,6 +1319,36 @@ mod tests {
         );
         drop(rows);
         assert_eq!(text.rows(20).1.len(), 3, "cut again at a new width");
+    }
+
+    /// A markdown file is shown as its page, rendered, and still offers its
+    /// source; a plain text file is neither.
+    #[test]
+    fn a_markdown_file_is_shown_as_its_page() {
+        let mut viewer = Viewer::default();
+        let mut notes = three().remove(0);
+        notes.text = true;
+        notes.name = "README.md".to_string();
+        viewer.show(vec![notes], "f0");
+        viewer.read(
+            "f0",
+            lines_of("# Title\n\n- [x] done\n\n| a | b |\n|---|---|\n| 1 | 2 |"),
+        );
+        let (_, page, _) = viewer.page(window()).expect("a page for a markdown file");
+        assert!(page.contains("<h1>Title</h1>"), "{page}");
+        assert!(page.contains("<table>"), "{page}");
+        assert!(page.contains("checkbox"), "{page}");
+        assert!(viewer.html(), "no Source button for it");
+
+        viewer.source = true;
+        assert!(viewer.page(window()).is_none(), "the source was asked for");
+
+        let mut log = three().remove(0);
+        log.text = true;
+        log.name = "build.log".to_string();
+        viewer.show(vec![log], "f0");
+        viewer.source = false;
+        assert!(viewer.page(window()).is_none(), "a log is not a page");
     }
 
     /// The wheel over a text file scrolls it, as far as there is to scroll.

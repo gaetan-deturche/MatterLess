@@ -841,6 +841,21 @@ fn nest_by_indent(source: &str) -> Cow<'_, str> {
     }
 }
 
+/// A markdown file as HTML, for showing it as a page rather than as its text.
+///
+/// The server's own flavour plus what a file written for GitHub expects: task
+/// lists and footnotes are not in a message, and are in a README.
+pub fn to_html(source: &str) -> String {
+    let mut options = Options::empty();
+    options.insert(Options::ENABLE_STRIKETHROUGH);
+    options.insert(Options::ENABLE_TABLES);
+    options.insert(Options::ENABLE_TASKLISTS);
+    options.insert(Options::ENABLE_FOOTNOTES);
+    let mut html = String::with_capacity(source.len() * 3 / 2);
+    pulldown_cmark::html::push_html(&mut html, Parser::new_ext(source, options));
+    html
+}
+
 pub fn parse(source: &str) -> Vec<Node> {
     if source.trim().is_empty() {
         return Vec::new();
