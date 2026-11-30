@@ -974,6 +974,12 @@ async fn run(
     again.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     // The first beat is immediate, and sign-in has just asked.
     again.tick().await;
+    // Whether anybody is at the computer, looked at more often than the beat:
+    // a reader back from lunch who works in another window was left away for
+    // up to a minute, until the next beat noticed them.
+    let mut look = tokio::time::interval(LOOK_FOR_THE_READER);
+    look.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut gone = false;
     // Channels a membership pull was made for and did not bring back.
     let mut strangers: std::collections::HashSet<String> = std::collections::HashSet::new();
     // The conversation and team of the last button pressed.
@@ -984,6 +990,13 @@ async fn run(
 
     loop {
         tokio::select! {
+            _ = look.tick() => {
+                let (back, now_gone) = came_back(gone, system_idle());
+                if back {
+                    handle.active();
+                }
+                gone = now_gone;
+            }
             _ = again.tick() => {
                 // Somebody at this computer, in whatever window: the official
                 // desktop client reports the system's idle time, not its own
@@ -2496,6 +2509,21 @@ mod shrinking {
 #[cfg(test)]
 mod tests {
 
+    /// A reader back at the computer is said to be back at the next look, and
+    /// only then -- not on every look while they stay.
+    #[test]
+    fn a_return_is_said_once_and_only_after_being_gone() {
+        use std::time::Duration;
+        let away = Some(super::STILL_HERE + Duration::from_secs(1));
+        let here = Some(Duration::from_secs(2));
+        assert_eq!(super::came_back(false, here), (false, false), "never left");
+        assert_eq!(super::came_back(false, away), (false, true), "just left");
+        assert_eq!(super::came_back(true, away), (false, true), "still gone");
+        assert_eq!(super::came_back(true, here), (true, false), "back");
+        // Nothing to go on is not a return.
+        assert_eq!(super::came_back(true, None), (false, true));
+    }
+
     /// Windows answers how long the session has been idle, which is what keeps
     /// the reader online while they work in another window.
     #[cfg(windows)]
@@ -3311,6 +3339,23 @@ const STATUSES_AGAIN: std::time::Duration = std::time::Duration::from_secs(60);
 /// How recent the last input anywhere on the computer must be for the reader
 /// to count as here: a beat, and some slack for the beat being late.
 const STILL_HERE: std::time::Duration = std::time::Duration::from_secs(75);
+
+/// How often the computer is asked whether anybody is at it, between beats.
+///
+/// One call that reads a counter, so it is cheap to ask often -- and it is
+/// what decides how long a reader who has come back still shows as away.
+const LOOK_FOR_THE_READER: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Whether the reader has just come back to the computer, and whether they
+/// are gone now, from whether they were gone at the last look.
+///
+/// Only the return is said at once: being here is said on the beat anyway,
+/// and saying it every five seconds would be twelve messages a minute for
+/// one that changes nothing.
+fn came_back(was_gone: bool, idle: Option<std::time::Duration>) -> (bool, bool) {
+    let here = idle.is_some_and(|idle| idle < STILL_HERE);
+    (here && was_gone, !here)
+}
 
 /// How long since the last keyboard or mouse input anywhere in this session.
 #[cfg(windows)]
