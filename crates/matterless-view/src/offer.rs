@@ -32,6 +32,10 @@ pub const CHANNELS: char = '~';
 /// An emoji by name, `:smile:`, as every Mattermost client completes it.
 pub const EMOJI: char = ':';
 pub const SIGILS: [char; 3] = [PEOPLE, CHANNELS, EMOJI];
+/// What opens a list in the search box, where a name follows a modifier
+/// rather than a sigil, and the sigil each stands for.
+pub const SEARCH_TAGS: [(&str, char); 3] =
+    [("from:", PEOPLE), ("in:", CHANNELS), ("channel:", CHANNELS)];
 
 /// One thing a half-typed name could mean.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -74,6 +78,9 @@ pub struct Offer {
     /// list hangs from: at the box's left edge it was a list for a word typed
     /// at the far end of the line.
     pub from: Option<f32>,
+    /// Under the box rather than over it: the search box is at the top of
+    /// what it is in, with no room above it.
+    pub below: bool,
     /// The row the pointer was over last frame, so moving onto another one
     /// chooses it and a pointer left still does not undo the arrows.
     pointed: Option<usize>,
@@ -137,7 +144,10 @@ impl Offer {
         // on. A box pushed up under the header leaves less than a row above
         // it, and a list that took one anyway would be drawn over the very
         // box it is offering names to.
-        let room = (box_of.y - LIFT - within.y).max(0.0);
+        let room = match self.below {
+            true => (within.bottom() - box_of.bottom() - LIFT).max(0.0),
+            false => (box_of.y - LIFT - within.y).max(0.0),
+        };
         let height = wanted.min(room);
         let width = WIDTH.min(box_of.width.max(120.0));
         // Half a row's padding back, so the first row's words line up with the
@@ -147,12 +157,11 @@ impl Offer {
             .map_or(box_of.x, |from| from - PADDING)
             .min(box_of.right() - width)
             .max(box_of.x);
-        Rect::new(
-            left,
-            (box_of.y - LIFT - height).max(within.y),
-            width,
-            height,
-        )
+        let top = match self.below {
+            true => box_of.bottom() + LIFT,
+            false => (box_of.y - LIFT - height).max(within.y),
+        };
+        Rect::new(left, top, width, height)
     }
 
     pub fn boxes(&self, box_of: Rect, within: Rect) -> Vec<Placed> {
@@ -362,6 +371,19 @@ mod tests {
     }
 
     /// The list hangs from where the name begins, and never past the box.
+    /// In the search box, which has nothing above it, it hangs underneath.
+    #[test]
+    fn a_list_for_the_search_box_hangs_under_it() {
+        let mut offer = Offer::default();
+        offer.show(PEOPLE, "a", some(&["amy", "abe"]));
+        offer.below = true;
+        let field = Rect::new(100.0, 10.0, 300.0, 30.0);
+        let window = Rect::new(0.0, 0.0, 800.0, 600.0);
+        let hangs = offer.rect(field, window);
+        assert_eq!(hangs.y, field.bottom() + LIFT);
+        assert!(hangs.height >= ROW * 2.0, "both rows fit: {hangs:?}");
+    }
+
     #[test]
     fn the_list_hangs_from_the_name_being_typed() {
         let box_of = Rect::new(100.0, 500.0, 900.0, 60.0);

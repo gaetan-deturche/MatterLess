@@ -361,6 +361,30 @@ fn choosing_a_name_replaces_what_was_typed_for_it() {
     );
 }
 
+/// In the search box a name follows `from:` or `in:`, and choosing one keeps
+/// the modifier: `from:gae` becomes `from:gaetan.deturche `.
+#[test]
+fn a_search_modifier_is_completed_after_its_tag() {
+    let mut fonts = Fonts::new();
+    let tags = crate::offer::SEARCH_TAGS;
+    let mut composer = Composer::new(NAME);
+    composer.lay_out(&mut fonts, panel().width);
+    composer.fill("budget From:gae", &mut fonts);
+    composer.lay_out(&mut fonts, panel().width);
+    let (sigil, said) = composer.being_tagged(&tags).expect("a name being typed");
+    assert_eq!((sigil, said.as_str()), ('@', "gae"));
+    composer.tag_it(&mut fonts, &said, "gaetan.deturche");
+    assert_eq!(composer.text(), "budget From:gaetan.deturche ");
+    assert_eq!(composer.being_tagged(&tags), None, "finished");
+
+    composer.fill("in:", &mut fonts);
+    composer.lay_out(&mut fonts, panel().width);
+    assert_eq!(composer.being_tagged(&tags), Some(('~', String::new())));
+    composer.fill("budget", &mut fonts);
+    composer.lay_out(&mut fonts, panel().width);
+    assert_eq!(composer.being_tagged(&tags), None, "no modifier");
+}
+
 /// An emoji is named after a colon and finished with one: `:sm` becomes
 /// `:smile: `. A colon inside a word -- a time, a URL -- opens nothing.
 #[test]

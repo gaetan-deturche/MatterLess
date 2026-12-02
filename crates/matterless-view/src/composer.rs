@@ -605,8 +605,33 @@ impl Composer {
     /// the left of its sigil, which is where the list of what it could mean
     /// hangs. The caret when the sigil's glyph cannot be found.
     pub fn named_from(&self, within: Rect, sigil: char, said: &str) -> Option<f32> {
+        self.typed_from(within, said.len() + sigil.len_utf8())
+    }
+
+    /// The value of a search modifier being typed at the caret -- the
+    /// `gae` of `from:gae` -- and the sigil its tag stands for, as
+    /// `being_named` answers for a sigil. `None` once a space ends the word.
+    pub fn being_tagged(&self, tags: &[(&str, char)]) -> Option<(char, String)> {
         let cursor = self.editor.cursor();
-        let start = cursor.index.checked_sub(said.len() + sigil.len_utf8())?;
+        let line = self.editor.with_buffer(|buffer| {
+            buffer
+                .lines
+                .get(cursor.line)
+                .map(|line| line.text().to_string())
+        })?;
+        let before = line.get(..cursor.index)?;
+        let word = before.rsplit(char::is_whitespace).next()?;
+        tags.iter().find_map(|(tag, sigil)| {
+            let head = word.get(..tag.len())?;
+            head.eq_ignore_ascii_case(tag)
+                .then(|| (*sigil, word[tag.len()..].to_string()))
+        })
+    }
+
+    /// Where the text `back` bytes behind the caret begins, across the window.
+    pub fn typed_from(&self, within: Rect, back: usize) -> Option<f32> {
+        let cursor = self.editor.cursor();
+        let start = cursor.index.checked_sub(back)?;
         let inner = self.inner(within);
         let found = self.editor.with_buffer(|buffer| {
             buffer
@@ -631,10 +656,20 @@ impl Composer {
         // Once per character of what was typed, plus the sigil, which is what
         // the editor offers: it owns the undo history, and a text set behind
         // its back is a step that cannot be reversed.
-        for _ in 0..said.chars().count() + 1 {
+        self.typed_over(fonts, said.chars().count() + 1, &format!("{sigil}{name} "));
+    }
+
+    /// Puts `name` in place of the value `being_tagged` answered about,
+    /// keeping its tag, with a space after as `name_it` has.
+    pub fn tag_it(&mut self, fonts: &mut Fonts, said: &str, name: &str) {
+        self.typed_over(fonts, said.chars().count(), &format!("{name} "));
+    }
+
+    fn typed_over(&mut self, fonts: &mut Fonts, back: usize, with: &str) {
+        for _ in 0..back {
             self.act(fonts, Action::Backspace);
         }
-        for character in format!("{sigil}{name} ").chars() {
+        for character in with.chars() {
             self.act(fonts, Action::Insert(character));
         }
         self.touched = true;

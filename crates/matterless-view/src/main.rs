@@ -6691,9 +6691,6 @@ impl App {
         if let Some(body) = self.thread_body() {
             boxes.extend(self.thread_composer.boxes_in(body));
         }
-        if let Some((_, box_of, within)) = self.naming_in() {
-            boxes.extend(self.naming.boxes(box_of, within));
-        }
         boxes.extend(self.picker.boxes(self.picked_near, self.picker_within()));
         // The list under the strip has no pane of its own, so its boxes are
         // placed from the column rather than from one.
@@ -6714,6 +6711,10 @@ impl App {
                 pane,
                 field: self.search_field(pane),
             }));
+        }
+        // After the search's, whose list it hangs over.
+        if let Some((_, box_of, within)) = self.naming_in() {
+            boxes.extend(self.naming.boxes(box_of, within));
         }
         // The edge itself, over whatever is drawn on either side of it: it
         // is six pixels wide and everything it overlaps is something else's,
@@ -7353,6 +7354,7 @@ impl App {
             // Asking it to resume one would put a draft from somewhere else
             // over what somebody wrote.
             Which::Editing => return,
+            Which::Search => return,
         };
         match draft {
             Some(draft) => box_of.fill(&draft, fonts),
@@ -7691,6 +7693,15 @@ impl App {
                 let (row, within) = self.edited_row()?;
                 Some((Which::Editing, self.edit.field(row, within), within))
             }
+            Some(matterless_view::search::NAME) => {
+                let pane = matterless_view::aside::rect(self.column_rect(), self.pane_width);
+                // Under the strip's field it hangs over the conversation.
+                let within = match self.search.open() {
+                    true => pane,
+                    false => self.window_rect(),
+                };
+                Some((Which::Search, self.search_field(pane), within))
+            }
             _ => None,
         }
     }
@@ -7710,17 +7721,26 @@ impl App {
             Which::Channel => &self.composer,
             Which::Thread => &self.thread_composer,
             Which::Editing => &self.edit.box_of,
+            Which::Search => &self.search.query,
         };
-        let Some((sigil, said)) = box_of.being_named(&matterless_view::offer::SIGILS) else {
+        // A query names a person after `from:` and a channel after `in:`,
+        // and the store knows every one it can match.
+        let named = match which {
+            Which::Search => box_of.being_tagged(&matterless_view::offer::SEARCH_TAGS),
+            _ => box_of.being_named(&matterless_view::offer::SIGILS),
+        };
+        let Some((sigil, said)) = named else {
             self.naming.hide();
             return;
         };
+        // `from:@amy` and `in:~dev` are what the query reads too.
+        let asked = said.trim_start_matches(['@', '~']);
         let Some(store) = self.store.as_ref() else {
             return;
         };
         let found: Vec<matterless_view::offer::Suggestion> = match sigil {
             matterless_view::offer::CHANNELS => store
-                .channels_matching(&said, 6)
+                .channels_matching(asked, 6)
                 .unwrap_or_default()
                 .into_iter()
                 // A direct message has no name anybody can type, so it is not
@@ -7788,7 +7808,7 @@ impl App {
                 found
             }
             _ => store
-                .users_matching(&said, 6)
+                .users_matching(asked, 6)
                 .unwrap_or_default()
                 .into_iter()
                 .map(|user| {
@@ -7814,7 +7834,11 @@ impl App {
                 .collect(),
         };
         self.naming.show(sigil, &said, found);
-        self.naming.from = box_of.named_from(typed_in, sigil, &said);
+        self.naming.below = which == Which::Search;
+        self.naming.from = match which {
+            Which::Search => box_of.typed_from(typed_in, said.len()),
+            _ => box_of.named_from(typed_in, sigil, &said),
+        };
     }
 
     /// Answers the offer, and takes the keys it used off the box.
@@ -7847,8 +7871,12 @@ impl App {
                     Which::Channel => &mut self.composer,
                     Which::Thread => &mut self.thread_composer,
                     Which::Editing => &mut self.edit.box_of,
+                    Which::Search => &mut self.search.query,
                 };
-                box_of.name_it(fonts, sigil, &said, &one.insert);
+                match which {
+                    Which::Search => box_of.tag_it(fonts, &said, &one.insert),
+                    _ => box_of.name_it(fonts, sigil, &said, &one.insert),
+                }
                 self.naming.hide();
                 self.relayout();
                 self.redraw();
@@ -9971,19 +9999,6 @@ impl App {
             scene.glyphs(glyphs, palette.soft, palette.faint);
         }
 
-        // Over both boxes, because it is in front of the one being typed in
-        // and has to be readable over the conversation behind it.
-        if let Some((_, box_of, within)) = self.naming_in() {
-            scene.clip_to(0.0, 0.0, self.size.0 as f32, self.size.1 as f32);
-            let mut canvas = Canvas {
-                scene: &mut scene,
-                painter: &mut self.painter,
-                fonts: &mut self.fonts,
-                palette: &self.palette,
-            };
-            self.naming.draw(&mut canvas, box_of, within);
-        }
-
         drop(probe);
         // Every overlay after this is drawn on the Threads view too. It used to
         // stop here when the view was open, which left the Drafts pane an empty
@@ -10024,6 +10039,19 @@ impl App {
                 let field = self.search.in_pane(pane);
                 self.search.query.draw(&mut canvas, field, true);
             }
+        }
+        // Over both boxes, because it is in front of the one being typed in
+        // and has to be readable over the conversation behind it -- and over
+        // the search's list and pane, for the search box's.
+        if let Some((_, box_of, within)) = self.naming_in() {
+            scene.clip_to(0.0, 0.0, self.size.0 as f32, self.size.1 as f32);
+            let mut canvas = Canvas {
+                scene: &mut scene,
+                painter: &mut self.painter,
+                fonts: &mut self.fonts,
+                palette: &self.palette,
+            };
+            self.naming.draw(&mut canvas, box_of, within);
         }
         // In the row rather than over the window, so it is clipped to the
         // stream like the message it stands in place of.
@@ -11885,6 +11913,8 @@ enum Which {
     Channel,
     Thread,
     Editing,
+    /// The search box, which is no message but names people and channels.
+    Search,
 }
 
 /// Where the reader was in the conversation and in the thread beside it, if
