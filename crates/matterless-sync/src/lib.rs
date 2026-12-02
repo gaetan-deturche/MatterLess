@@ -46,6 +46,24 @@ impl Arrival {
     }
 }
 
+/// What a list of posts says about its channel's history.
+///
+/// Only a page of the channel says where its history begins. A thread and a
+/// catch-up were recorded as pages, and their `prev_post_id` -- always empty,
+/// because neither is paged -- marked the channel as read back to its first
+/// message: scrolling up stopped at the 3rd of November in a channel years
+/// old.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Span {
+    /// One unbroken stretch of the channel, and whether there is older.
+    Page,
+    /// Everything changed since a moment: where the history now ends, and
+    /// nothing about where it starts -- an old message edited since is in it.
+    Since,
+    /// Posts from anywhere in the channel, such as one thread's.
+    Loose,
+}
+
 #[derive(Debug, Clone)]
 pub enum Delta {
     /// A post was written. `in_stream` is false for thread context that must be
@@ -219,6 +237,20 @@ impl SyncEngine {
         context: &SyncContext,
         now: Timestamp,
     ) -> Result<Vec<Delta>> {
+        self.apply_posts(channel_id, list, arrival, context, now, Span::Page)
+    }
+
+    /// Merges posts that are not necessarily a page of the channel, recording
+    /// only what `span` says about its history.
+    pub fn apply_posts(
+        &self,
+        channel_id: &str,
+        list: &PostList,
+        arrival: Arrival,
+        context: &SyncContext,
+        now: Timestamp,
+        span: Span,
+    ) -> Result<Vec<Delta>> {
         let mut posts: Vec<Post> = Vec::with_capacity(list.posts.len());
         posts.extend(list.posts.values().cloned());
         // Oldest first, so a root is written before its reply.
@@ -239,7 +271,7 @@ impl SyncEngine {
             deltas.push(self.post_delta(post, outcome.change, arrival, in_stream, None, context));
         }
 
-        self.record_sync_state(channel_id, list, now)?;
+        self.record_sync_state(channel_id, list, now, span)?;
         if let Some(unread) = self.store.unread(channel_id, &context.me.id)? {
             deltas.push(Delta::UnreadChanged {
                 channel_id: channel_id.to_string(),
@@ -632,12 +664,40 @@ impl SyncEngine {
         }
     }
 
-    fn record_sync_state(&self, channel_id: &str, list: &PostList, now: Timestamp) -> Result<()> {
+    fn record_sync_state(
+        &self,
+        channel_id: &str,
+        list: &PostList,
+        now: Timestamp,
+        span: Span,
+    ) -> Result<()> {
+        if span == Span::Loose {
+            return Ok(());
+        }
         let Some(newest) = list.newest_in_order() else {
             return Ok(());
         };
         let oldest = list.oldest_in_order().unwrap_or(newest);
-        let held = self.store.sync_state(channel_id)?.unwrap_or(SyncState {
+        let held = self.store.sync_state(channel_id)?;
+        if span == Span::Since {
+            // Only onto a stretch already held: on its own a catch-up says
+            // nothing about where that stretch starts.
+            let Some(held) = held else {
+                return Ok(());
+            };
+            let newer = newest.create_at >= held.synced_to;
+            self.store.set_sync_state(&SyncState {
+                synced_to: held.synced_to.max(newest.create_at),
+                newest_post_id: match newer {
+                    true => newest.id.clone(),
+                    false => held.newest_post_id.clone(),
+                },
+                last_reconciled_at: now,
+                ..held
+            })?;
+            return Ok(());
+        }
+        let held = held.unwrap_or(SyncState {
             channel_id: channel_id.to_string(),
             ..SyncState::default()
         });

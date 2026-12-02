@@ -306,6 +306,81 @@ fn a_deleted_post_is_gone_from_the_store_and_not_merely_announced() {
     assert!(held.is_deleted(), "the store still holds it alive");
 }
 
+/// Reported 2026-12-02: a channel would not scroll back past the 3rd of
+/// November. A thread and a catch-up are not pages of the channel, and their
+/// empty `prev_post_id` had marked its history as begun.
+#[test]
+fn a_thread_or_a_catch_up_is_not_the_beginning_of_the_channel() {
+    let engine = engine();
+    let context = SyncContext::new(me(), ThreadMode::Flat);
+    engine
+        .apply_post_list(
+            "c1",
+            &list_with_context(),
+            Arrival::Backfill,
+            &context,
+            7_000,
+        )
+        .unwrap();
+    let before = engine.store().sync_state("c1").unwrap().unwrap();
+
+    // An old thread: its root long before anything held, nothing paged.
+    let mut posts = HashMap::new();
+    posts.insert("old-root".to_string(), post("old-root", 5, ""));
+    posts.insert("old-reply".to_string(), post("old-reply", 6, "old-root"));
+    let thread = PostList {
+        order: vec!["old-reply".to_string(), "old-root".to_string()],
+        posts,
+        next_post_id: String::new(),
+        prev_post_id: String::new(),
+        has_next: false,
+    };
+    engine
+        .apply_posts(
+            "c1",
+            &thread,
+            Arrival::Backfill,
+            &context,
+            8_000,
+            Span::Loose,
+        )
+        .unwrap();
+    assert_eq!(engine.store().sync_state("c1").unwrap().unwrap(), before);
+    assert!(
+        engine.store().post("old-root").unwrap().is_some(),
+        "still stored"
+    );
+
+    // A catch-up: newer, and an old message edited since, which is in it too.
+    let mut posts = HashMap::new();
+    posts.insert("edited".to_string(), post("edited", 7, ""));
+    posts.insert("new".to_string(), post("new", 300, ""));
+    let since = PostList {
+        order: vec!["new".to_string(), "edited".to_string()],
+        posts,
+        next_post_id: String::new(),
+        prev_post_id: String::new(),
+        has_next: false,
+    };
+    engine
+        .apply_posts("c1", &since, Arrival::Resync, &context, 9_000, Span::Since)
+        .unwrap();
+    let after = engine.store().sync_state("c1").unwrap().unwrap();
+    assert_eq!(
+        (after.synced_to, after.newest_post_id.as_str()),
+        (300, "new")
+    );
+    assert_eq!(
+        (after.synced_from, after.oldest_post_id.as_str()),
+        (before.synced_from, before.oldest_post_id.as_str()),
+        "the start of the history moved to an edit"
+    );
+    assert!(
+        !after.reached_beginning,
+        "a catch-up said the channel began"
+    );
+}
+
 #[test]
 fn sync_state_tracks_the_contiguous_range_and_the_beginning() {
     let engine = engine();

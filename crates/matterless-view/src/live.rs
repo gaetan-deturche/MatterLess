@@ -1630,12 +1630,15 @@ async fn run(
                             // so none of them may interrupt anybody.
                             let quiet =
                                 SyncContext::new(context.me.clone(), ThreadMode::Collapsed);
-                            match engine.apply_post_list(
+                            // Not a page of the channel: its history neither
+                            // begins nor ends with this thread.
+                            match engine.apply_posts(
                                 &channel_id,
                                 &list,
                                 Arrival::Backfill,
                                 &quiet,
                                 0,
+                                matterless_sync::Span::Loose,
                             ) {
                                 Ok(deltas) => {
                                     // Who wrote them, before the window draws
@@ -4279,12 +4282,13 @@ async fn catch_up(rest: &RestClient, engine: &SyncEngine, context: &SyncContext)
                 continue;
             }
         };
-        match engine.apply_post_list(
+        match engine.apply_posts(
             channel_id,
             &list,
             Arrival::Resync,
             context,
             crate::clock::now() * 1_000,
+            matterless_sync::Span::Since,
         ) {
             Ok(found) => deltas.extend(found),
             Err(error) => eprintln!("catching up {channel_id}: {error}"),

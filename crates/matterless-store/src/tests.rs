@@ -1144,6 +1144,35 @@ fn a_position_is_kept_and_added_where_it_is_missing() {
     );
 }
 
+/// A history marked as begun by the bug migration 16 is for pages back from
+/// its newest post again.
+#[test]
+fn a_history_marked_as_begun_is_paged_again_from_its_newest() {
+    let store = store();
+    store
+        .set_sync_state(&SyncState {
+            channel_id: "c1".into(),
+            synced_from: 5,
+            synced_to: 900,
+            oldest_post_id: "old-root".into(),
+            newest_post_id: "newest".into(),
+            reached_beginning: true,
+            last_reconciled_at: 1,
+        })
+        .unwrap();
+    {
+        let connection = store.connection.lock().unwrap();
+        connection
+            .pragma_update(None, "user_version", 15_i64)
+            .unwrap();
+        crate::schema::prepare(&connection).unwrap();
+    }
+    let state = store.sync_state("c1").unwrap().unwrap();
+    assert!(!state.reached_beginning);
+    assert_eq!(state.oldest_post_id, "newest");
+    assert_eq!((state.synced_from, state.synced_to), (900, 900));
+}
+
 /// The upgrade path, which is the one that runs on a database somebody has.
 ///
 /// A drafts table from before the files column, stamped at the version that

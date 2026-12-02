@@ -158,7 +158,7 @@ impl BadgeState {
     }
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct SyncState {
     pub channel_id: String,
     pub synced_from: Timestamp,

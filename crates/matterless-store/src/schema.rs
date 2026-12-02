@@ -101,7 +101,19 @@ const MIGRATION_15: &str = "
 ALTER TABLE threads ADD COLUMN participants TEXT NOT NULL DEFAULT '';
 ";
 
-pub const TARGET_VERSION: i64 = 15;
+/// Migration 16: histories marked as begun where they had not.
+///
+/// A thread and a catch-up were recorded as pages of their channel, so a
+/// channel could be marked as read back to its first message, and its oldest
+/// held post be an old thread's root with a hole after it. Nothing says which
+/// rows that happened to, so each starts again from its newest post: paging
+/// back from there fetches what is held again and fills what is not.
+const MIGRATION_16: &str = "
+UPDATE sync_state
+   SET reached_beginning = 0, oldest_post_id = newest_post_id, synced_from = synced_to;
+";
+
+pub const TARGET_VERSION: i64 = 16;
 
 // Migration 1 is frozen: the shell now keeps a real database with real history,
 // so every change gets its own step from here.
@@ -541,6 +553,9 @@ fn migrate(connection: &Connection) -> rusqlite::Result<()> {
         .any(|name| name == "threads.participants")
     {
         connection.execute_batch(MIGRATION_15)?;
+    }
+    if version < 16 {
+        connection.execute_batch(MIGRATION_16)?;
     }
     connection.pragma_update(None, "user_version", TARGET_VERSION)?;
     tracing::info!(from = version, to = TARGET_VERSION, "store migrated");
