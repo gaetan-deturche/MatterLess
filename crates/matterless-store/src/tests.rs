@@ -1904,6 +1904,14 @@ fn a_local_search_honours_from_in_and_dates() {
     assert!(found("from:nobody budget").is_empty());
     assert!(found("in:nowhere budget").is_empty());
 
+    // Reported 2026-12-02: `from:gaetan` found nothing for `gaetan.deturche`.
+    // Nobody by the whole name, so the start of one: a username's, or a
+    // first name's.
+    assert_eq!(found("from:amy"), vec!["p1"], "the start of a username");
+    assert_eq!(found("from:bo budget"), vec!["p2"]);
+    // A wildcard typed is a character, not "anybody".
+    assert!(found("from:_").is_empty());
+
     // And the FTS syntax hazard is still handled: this must run, not throw.
     assert!(found("say \"hello\" -Wall").is_empty());
 }

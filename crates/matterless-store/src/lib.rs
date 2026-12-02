@@ -778,9 +778,26 @@ impl Store {
                     OR lower(nickname) = ?1
                     OR lower(first_name || '.' || last_name) = ?1",
             )?;
-            let matched = statement
+            let mut matched = statement
                 .query_map(params![name], |row| row.get::<_, String>(0))?
                 .collect::<rusqlite::Result<Vec<String>>>()?;
+            // Nobody by that whole name: anybody whose name starts with it.
+            // `from:gaetan` found nothing, because the username is
+            // `gaetan.deturche` -- the app completes the name as it is typed,
+            // and this box does not.
+            if matched.is_empty() {
+                let mut statement = connection.prepare(
+                    "SELECT id FROM users
+                     WHERE lower(username) LIKE ?1 ESCAPE '\\'
+                        OR lower(nickname) LIKE ?1 ESCAPE '\\'
+                        OR lower(first_name) LIKE ?1 ESCAPE '\\'
+                        OR lower(first_name || '.' || last_name) LIKE ?1 ESCAPE '\\'",
+                )?;
+                let start = format!("{}%", like_escaped(&name.to_lowercase()));
+                matched = statement
+                    .query_map(params![start], |row| row.get::<_, String>(0))?
+                    .collect::<rusqlite::Result<Vec<String>>>()?;
+            }
             if matched.is_empty() {
                 return Ok(Vec::new());
             }
@@ -2697,6 +2714,19 @@ fn row_to_post(row: &rusqlite::Row<'_>) -> PostRow {
         })
     };
     Ok(build())
+}
+
+/// `text` taken literally by a `LIKE ... ESCAPE '\'`: an underscore is common
+/// in a username, and unescaped it matches any one character.
+fn like_escaped(text: &str) -> String {
+    let mut escaped = String::with_capacity(text.len());
+    for character in text.chars() {
+        if matches!(character, '%' | '_' | '\\') {
+            escaped.push('\\');
+        }
+        escaped.push(character);
+    }
+    escaped
 }
 
 #[cfg(test)]
