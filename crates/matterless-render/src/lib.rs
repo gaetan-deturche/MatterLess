@@ -1211,21 +1211,14 @@ fn buttons_of(
             if !shown {
                 return None;
             }
-            // With progress on, an answer's name carries its count, which the
-            // reader's votes are not named with.
-            let answer = match name.rsplit_once(" (") {
-                Some((answer, count))
-                    if count.strip_suffix(')').is_some_and(|count| {
-                        !count.is_empty() && count.bytes().all(|byte| byte.is_ascii_digit())
-                    }) =>
-                {
-                    answer
-                }
-                _ => name.as_str(),
-            };
+            // With progress on, an answer's name carries its count, and so do
+            // the reader's votes -- at the count when they voted, which has
+            // moved on since. Compared without it on both sides.
+            let answer = uncounted(&name);
             let chosen = is_poll
                 && id.starts_with("vote")
-                && poll.is_some_and(|poll| poll.voted.iter().any(|voted| voted == answer));
+                && poll
+                    .is_some_and(|poll| poll.voted.iter().any(|voted| uncounted(voted) == answer));
             Some(AttachmentButton {
                 id,
                 style: attachment_string(action, "style").unwrap_or_else(|| "default".to_string()),
@@ -1234,6 +1227,20 @@ fn buttons_of(
             })
         })
         .collect()
+}
+
+/// A poll answer's name without the ` (12)` matterpoll puts after it.
+fn uncounted(name: &str) -> &str {
+    match name.rsplit_once(" (") {
+        Some((answer, count))
+            if count.strip_suffix(')').is_some_and(|count| {
+                !count.is_empty() && count.bytes().all(|byte| byte.is_ascii_digit())
+            }) =>
+        {
+            answer
+        }
+        _ => name,
+    }
 }
 
 fn parse_attachments(

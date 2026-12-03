@@ -448,6 +448,14 @@ const NBSP: &str = "\u{00A0}";
 /// at 32px against its 14px body.
 pub const JUMBO: f32 = 2.0;
 
+/// The room the check before a chosen poll answer takes, gap included.
+///
+/// A count is on every answer, so the fill alone was all that said which one
+/// was the reader's.
+pub fn answer_mark(theme: &Theme) -> f32 {
+    theme.pill_size + 4.0
+}
+
 /// The line words of `size` are set on: the body's, unless they are larger
 /// than the body, which only a message made of emoji is.
 fn line_height_at(size: f32, theme: &Theme) -> f32 {
@@ -1878,8 +1886,13 @@ pub fn lay_out_opened(fonts: &mut Fonts, row: &Row, theme: &Theme, opened: bool)
                     },
                 )
                 .width
-                    + theme.card_padding * 2.0)
-                    .min(inner);
+                    + theme.card_padding * 2.0
+                    + if button.chosen {
+                        answer_mark(theme)
+                    } else {
+                        0.0
+                    })
+                .min(inner);
                 if x > inset && x + width > inset + inner {
                     x = inset;
                     y += theme.button_height + theme.pill_gap;
@@ -4001,6 +4014,39 @@ mod tests {
             buttons.iter().any(|block| block.y > buttons[0].y),
             "a narrow card wraps them"
         );
+    }
+
+    /// The reader's own answer is wider by the check drawn before it.
+    #[test]
+    fn a_chosen_answer_keeps_room_for_its_check() {
+        let mut fonts = Fonts::new();
+        let theme = Theme::default();
+        let mut width = |chosen: bool| {
+            let mut said = post(Vec::new());
+            said.body_is_attachment_only = true;
+            said.attachments = vec![matterless_render::Attachment {
+                author: None,
+                color: None,
+                pretext: Vec::new(),
+                title: None,
+                title_link: None,
+                text: Vec::new(),
+                fields: Vec::new(),
+                buttons: vec![matterless_render::AttachmentButton {
+                    id: "vote0".into(),
+                    name: "La porte (25)".into(),
+                    style: "default".into(),
+                    chosen,
+                }],
+            }];
+            lay_out(&mut fonts, &Row::Post { post: said }, &theme)
+                .blocks
+                .iter()
+                .find(|block| block.kind == Kind::Button)
+                .expect("a button")
+                .wrap
+        };
+        assert_eq!(width(true) - width(false), answer_mark(&theme));
     }
 
     /// Two short fields share a row, name over value; a long one takes the

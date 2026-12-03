@@ -1079,6 +1079,20 @@ fn a_polls_buttons_are_the_ones_this_reader_can_press() {
             ("deletePoll", false),
         ])
     );
+
+    // As matterpoll really names it: with the count when the vote was cast,
+    // which others' votes have since moved on.
+    seen.polls.insert(
+        "p1".into(),
+        PollSeen {
+            voted: vec!["Machine de gauche (2)".into()],
+            manage: false,
+        },
+    );
+    assert_eq!(
+        buttons(&seen),
+        owned(&[("vote0", true), ("vote1", false), ("resetVote", false)])
+    );
 }
 
 #[test]

@@ -2654,14 +2654,16 @@ impl Stream {
     /// Draws an attachment's buttons, as matterpoll styles them: the style's
     /// colour faint behind its words, and solid behind an answer the reader
     /// chose.
-    fn answered(&self, into: &mut Canvas<'_>, index: usize, top: f32, left: f32) {
+    fn answered(&self, into: &mut Canvas<'_>, index: usize, top: f32, left: f32, input: &Input) {
         let Canvas {
             scene,
             painter,
             fonts,
             palette,
         } = into;
-        for (block, button) in self.answers(index) {
+        for (ordinal, (block, button)) in self.answers(index).into_iter().enumerate() {
+            let under = input.hovered()
+                == Some(format!("{}/row/{index}/answer/{ordinal}", self.name).as_str());
             let x = left + self.theme.gutter + block.x;
             let y = top + block.y;
             let colour = match button.style.as_str() {
@@ -2671,8 +2673,13 @@ impl Stream {
                 "warning" => palette.flag,
                 _ => palette.ink,
             };
-            let [red, green, blue] =
-                palette.dimmed(colour, if button.chosen { 0.92 } else { 0.08 });
+            let strength = match (button.chosen, under) {
+                (true, false) => 0.92,
+                (true, true) => 0.8,
+                (false, false) => 0.08,
+                (false, true) => 0.2,
+            };
+            let [red, green, blue] = palette.dimmed(colour, strength);
             scene.rounded(
                 x,
                 y,
@@ -2681,16 +2688,6 @@ impl Stream {
                 [red, green, blue, 255],
                 CARD,
             );
-            let label = painter.run(
-                fonts,
-                &button.name,
-                x + self.theme.card_padding,
-                (y + (block.height - self.theme.pill_line) / 2.0).round(),
-                Run {
-                    bold: true,
-                    ..pill_run(&self.theme)
-                },
-            );
             let ink = match button.chosen {
                 true => {
                     let [red, green, blue, _] = palette.ground;
@@ -2698,6 +2695,29 @@ impl Stream {
                 }
                 false => colour,
             };
+            let mut text_at = x + self.theme.card_padding;
+            if button.chosen {
+                let side = self.theme.pill_size;
+                let check = painter.run(
+                    fonts,
+                    matterless_layout::marks::CHECK,
+                    text_at,
+                    (y + (block.height - side * 1.4) / 2.0).round(),
+                    Run::mark(side),
+                );
+                scene.glyphs(check, ink, palette.faint);
+                text_at += matterless_layout::row::answer_mark(&self.theme);
+            }
+            let label = painter.run(
+                fonts,
+                &button.name,
+                text_at,
+                (y + (block.height - self.theme.pill_line) / 2.0).round(),
+                Run {
+                    bold: true,
+                    ..pill_run(&self.theme)
+                },
+            );
             scene.glyphs(label, ink, palette.faint);
         }
     }
@@ -3139,7 +3159,7 @@ impl Stream {
                     // And before it for the same reason: a ground painted
                     // after the words it is meant to be behind covers them.
                     self.attached(&mut canvas, index, top, inner.x);
-                    self.answered(&mut canvas, index, top, inner.x);
+                    self.answered(&mut canvas, index, top, inner.x, input);
                     self.quote_bars(&mut canvas, index, top, inner.x, input);
                 }
                 let pieces = painter.pieces_of(fonts, row, top, &self.theme, palette, &self.custom);
