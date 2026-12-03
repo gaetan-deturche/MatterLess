@@ -3744,7 +3744,7 @@ pub fn picture_key(file: &matterless_render::FileRef) -> String {
 }
 
 /// Moves a piece sideways into its panel.
-fn shift(piece: matterless_paint::Piece, by: f32) -> matterless_paint::Piece {
+pub(crate) fn shift(piece: matterless_paint::Piece, by: f32) -> matterless_paint::Piece {
     use matterless_paint::Piece;
     match piece {
         // Never in a stream: the picture being looked at covers the whole

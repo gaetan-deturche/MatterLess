@@ -17,7 +17,10 @@
 //! pictures and videos are steppable -- there is nothing to magnify about a
 //! file card, so stepping never lands on one.
 
+use matterless_layout::Fonts;
+use matterless_layout::row::{RowLayout, Theme};
 use matterless_paint::Run;
+use matterless_render::Row;
 use matterless_ui::input::{Input, Key};
 use matterless_ui::{Placed, Rect};
 use matterless_widgets::{Canvas, Named};
@@ -45,6 +48,36 @@ const STEP_GAP: f32 = 4.0;
 const MARK_LINE: f32 = 21.0;
 const GAP: f32 = 8.0;
 const PADDING: f32 = 12.0;
+/// The message above what is looked at: how far from the top, how wide at
+/// most -- past this a line is too long to read in one sweep -- and how many
+/// lines of it under its author, which says what it is without taking the
+/// picture's room.
+const SAID_TOP: f32 = 16.0;
+const SAID_WIDTH: f32 = 880.0;
+const SAID_LINES: f32 = 4.0;
+
+/// The message the attachments came with, shown above them: what is looked at
+/// was said in a conversation, and the one dimmed behind is too faint to read.
+#[derive(Debug)]
+struct Said {
+    post_id: String,
+    /// Its words and who said them, without what the viewer itself shows.
+    post: matterless_render::PostRow,
+    theme: Theme,
+    custom: std::collections::HashMap<String, String>,
+    /// Laid out at a width, and that width.
+    laid: Option<(f32, RowLayout)>,
+}
+
+/// How wide the message is laid out in this window.
+fn said_width(window: Rect) -> f32 {
+    (window.width - MARGIN * 2.0 - PADDING * 2.0).clamp(40.0, SAID_WIDTH)
+}
+
+/// The most of the message shown: its author and `SAID_LINES` lines.
+fn said_cap(theme: &Theme) -> f32 {
+    theme.header_height + theme.line_height * SAID_LINES + theme.row_padding * 2.0
+}
 
 /// One attachment the viewer can show.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -218,6 +251,8 @@ pub enum Did {
     Browse(String),
     /// Near there, while the track is being dragged: `Seek` follows on release.
     Scrub(f64),
+    /// Shut it and go to the message it came with.
+    Go(String),
 }
 
 /// How much decoded picture is kept in memory. A window-sized picture is a few
@@ -338,6 +373,8 @@ pub struct Viewer {
     sheets: std::collections::HashMap<String, usize>,
     /// The wheel's turn not yet spent on turning a page.
     wheeled: f32,
+    /// The message it was opened from, when it was opened from one.
+    said: Option<Said>,
 }
 
 impl Viewer {
@@ -417,7 +454,105 @@ impl Viewer {
         self.scroll = 0.0;
         self.source = false;
         self.sheet = 0;
+        self.said = None;
         self.shown.get(at).cloned()
+    }
+
+    /// The message it was opened from, shown above what it holds. Its words
+    /// and author only: its attachments are what the viewer is showing.
+    pub fn tell(
+        &mut self,
+        post: &matterless_render::PostRow,
+        theme: Theme,
+        custom: std::collections::HashMap<String, String>,
+    ) {
+        let mut post = post.clone();
+        post.files.clear();
+        post.reactions.clear();
+        post.previews.clear();
+        post.attachments.clear();
+        post.poll_id = None;
+        self.said = Some(Said {
+            post_id: post.post_id.clone(),
+            post,
+            theme,
+            custom,
+            laid: None,
+        });
+    }
+
+    /// Lays the message out for the window, when its width has changed.
+    pub fn measure(&mut self, fonts: &mut Fonts, window: Rect) {
+        let width = said_width(window);
+        let Some(said) = self.said.as_mut() else {
+            return;
+        };
+        if said.laid.as_ref().is_some_and(|(at, _)| *at == width) {
+            return;
+        }
+        said.theme = Theme {
+            width,
+            ..said.theme
+        };
+        let row = Row::Post {
+            post: said.post.clone(),
+        };
+        said.laid = Some((
+            width,
+            matterless_layout::row::lay_out(fonts, &row, &said.theme),
+        ));
+    }
+
+    /// The pictures the message needs: its author's face and its emoji.
+    pub fn faces(&self) -> Vec<(String, u32, u32)> {
+        let Some(said) = self.said.as_ref() else {
+            return Vec::new();
+        };
+        let face = crate::stream::AVATAR as u32;
+        let mut wanted = vec![(
+            crate::stream::avatar_key(&said.post.author_id, said.post.avatar_at),
+            face,
+            face,
+        )];
+        let side = said.theme.emoji_size as u32;
+        if let Some((_, laid)) = said.laid.as_ref() {
+            wanted.extend(
+                laid.blocks
+                    .iter()
+                    .flat_map(|block| &block.spans)
+                    .filter_map(|span| span.emoji.as_ref())
+                    .filter_map(|name| said.custom.get(name))
+                    .map(|id| (crate::stream::emoji_key(id), side, side)),
+            );
+        }
+        wanted
+    }
+
+    /// Where the message is drawn, once it has been laid out.
+    fn said_rect(&self, window: Rect) -> Option<Rect> {
+        let said = self.said.as_ref()?;
+        let (width, laid) = said.laid.as_ref()?;
+        let outer = width + PADDING * 2.0;
+        Some(Rect::new(
+            window.x + (window.width - outer) / 2.0,
+            window.y + SAID_TOP,
+            outer,
+            laid.height.min(said_cap(&said.theme)) + PADDING * 2.0,
+        ))
+    }
+
+    /// The room left for what is looked at, under the message when there is
+    /// one and above the bar.
+    fn room(&self, window: Rect) -> Rect {
+        let top = self.said_rect(window).map_or(window.y + MARGIN, |said| {
+            (said.bottom() + GAP * 2.0).max(window.y + MARGIN)
+        });
+        Rect::new(
+            window.x + MARGIN,
+            top,
+            (window.width - MARGIN * 2.0).max(1.0),
+            (window.bottom() - MARGIN - BAR - top).max(1.0),
+        )
     }
 
     /// Which page of the PDF showing is wanted, from the first at nothing.
@@ -501,6 +636,7 @@ impl Viewer {
 
     pub fn hide(&mut self) {
         self.shown.clear();
+        self.said = None;
         self.at = 0;
         self.size = None;
         self.failed.clear();
@@ -538,12 +674,7 @@ impl Viewer {
 
     /// Where a text file is drawn: all the room the window leaves.
     fn text_rect(&self, window: Rect) -> Rect {
-        Rect::new(
-            window.x + MARGIN,
-            window.y + MARGIN,
-            (window.width - MARGIN * 2.0).max(1.0),
-            (window.height - MARGIN * 2.0 - BAR).max(1.0),
-        )
+        self.room(window)
     }
 
     /// The play button, at the start of the bar, for a video.
@@ -659,12 +790,7 @@ impl Viewer {
     /// it rather than to see it bigger than it is.
     pub fn picture_rect(&self, window: Rect) -> Option<Rect> {
         let (width, height) = self.size?;
-        let room = Rect::new(
-            window.x + MARGIN,
-            window.y + MARGIN,
-            (window.width - MARGIN * 2.0).max(1.0),
-            (window.height - MARGIN * 2.0 - BAR).max(1.0),
-        );
+        let room = self.room(window);
         let scale = (room.width / width as f32)
             .min(room.height / height as f32)
             .min(1.0);
@@ -754,6 +880,9 @@ impl Viewer {
             placed.push(named.at("play", play, 31));
             placed.push(named.at("frame-on", on, 31));
             placed.push(named.at("seek", track, 31));
+        }
+        if let Some(said) = self.said_rect(window) {
+            placed.push(named.at("said", said, 31));
         }
         // The picture itself catches its own press, so clicking what you are
         // looking at does not shut it.
@@ -917,6 +1046,7 @@ impl Viewer {
             // picture: nothing, which keeps a click on what you are reading
             // from closing it.
             Some("picture") => video.then_some(Did::Toggle),
+            Some("said") => self.said.as_ref().map(|said| Did::Go(said.post_id.clone())),
             _ if clicked == NAME => Some(Did::Close),
             _ => None,
         }
@@ -945,6 +1075,69 @@ impl Viewer {
             window.height,
             [0, 0, 0, 216],
         );
+        if let (Some(said), Some(band)) = (self.said.as_ref(), self.said_rect(window))
+            && let Some((_, laid)) = said.laid.as_ref()
+        {
+            // Lit under the pointer: pressing it goes to the message.
+            let ground = match input.hovered() == Some(named().of("said").as_str()) {
+                true => palette.raised,
+                false => palette.ground,
+            };
+            scene.rounded(band.x, band.y, band.width, band.height, ground, 8.0);
+            let inner = Rect::new(
+                band.x + PADDING,
+                band.y + PADDING,
+                band.width - PADDING * 2.0,
+                band.height - PADDING * 2.0,
+            );
+            scene.clip_to(inner.x, inner.y, inner.width, inner.height);
+            let pieces =
+                painter.pieces_of(fonts, laid, inner.y, &said.theme, palette, &said.custom);
+            // What the stream keeps for selecting and pressing words: the
+            // whole band is one press here.
+            scene.extend(
+                pieces
+                    .into_iter()
+                    .filter(|piece| {
+                        !matches!(
+                            piece,
+                            matterless_paint::Piece::Letters { .. }
+                                | matterless_paint::Piece::Press { .. }
+                        )
+                    })
+                    .map(|piece| crate::stream::shift(piece, inner.x)),
+            );
+            // The face in the gutter, as the stream draws it.
+            let face = crate::stream::AVATAR;
+            scene.rounded(
+                inner.x + 2.0,
+                inner.y + 4.0,
+                face,
+                face,
+                palette.raised,
+                face / 2.0,
+            );
+            scene.extend([matterless_paint::Piece::Image {
+                x: inner.x + 2.0,
+                y: inner.y + crate::stream::AVATAR_TOP,
+                width: face,
+                height: face,
+                key: crate::stream::avatar_key(&said.post.author_id, said.post.avatar_at),
+                radius: face / 2.0,
+            }]);
+            scene.clip_to(window.x, window.y, window.width, window.height);
+            // Cut short: says there is more, which pressing it shows.
+            if laid.height > inner.height + 0.5 {
+                let glyphs = painter.run(
+                    fonts,
+                    "…",
+                    inner.right() - 12.0,
+                    inner.bottom() - said.theme.line_height,
+                    Run::label(f32::MAX),
+                );
+                scene.glyphs(glyphs, palette.soft, palette.faint);
+            }
+        }
         let youtube = self.current().is_some_and(|one| one.youtube.is_some());
         match (picture, self.reading()) {
             // Black where YouTube's player sits: it is a window of its own over
@@ -1296,6 +1489,70 @@ mod tests {
 
     fn window() -> Rect {
         Rect::new(0.0, 0.0, 1000.0, 700.0)
+    }
+
+    /// The message the pictures came with sits above them, takes its room from
+    /// the picture rather than covering it, and leads back to it when pressed.
+    #[test]
+    fn the_message_sits_above_and_leads_back() {
+        use matterless_render::markdown::Node;
+        let mut fonts = Fonts::new();
+        let mut viewer = Viewer::default();
+        viewer.show(three(), "f0");
+        viewer.arrived("f0", (4000, 4000));
+        let alone = viewer.picture_rect(window()).expect("a picture");
+
+        let post = matterless_render::PostRow {
+            post_id: "p1".into(),
+            root_id: String::new(),
+            author_id: "u1".into(),
+            author_name: "someone".into(),
+            create_at: 0,
+            update_at: 0,
+            edited: false,
+            nodes: std::sync::Arc::new(vec![Node::Paragraph {
+                children: vec![Node::Text {
+                    value: "the wind, drafted".into(),
+                }],
+            }]),
+            reactions: Vec::new(),
+            files: Vec::new(),
+            attachments: Vec::new(),
+            avatar_at: 0,
+            bot: false,
+            poll_id: None,
+            body_is_attachment_only: false,
+            pending: false,
+            failed: false,
+            pinned: false,
+            saved: false,
+            following: false,
+            previews: Vec::new(),
+        };
+        viewer.tell(&post, Theme::default(), Default::default());
+        viewer.measure(&mut fonts, window());
+        let said = viewer.said_rect(window()).expect("the message");
+        let picture = viewer.picture_rect(window()).expect("a picture");
+        assert!(picture.y >= said.bottom(), "{said:?} over {picture:?}");
+        assert!(picture.height < alone.height, "the room is the picture's");
+        assert_eq!(viewer.faces().len(), 1, "the author's face");
+
+        let placed = viewer.boxes(window());
+        let mut input = Input::default();
+        input.apply(
+            matterless_ui::input::Event::PointerMoved {
+                x: said.x + said.width / 2.0,
+                y: said.y + said.height / 2.0,
+            },
+            &placed,
+        );
+        input.apply(matterless_ui::input::Event::PointerPressed, &placed);
+        input.apply(matterless_ui::input::Event::PointerReleased, &placed);
+        assert_eq!(viewer.react(&input, window()), Some(Did::Go("p1".into())));
+
+        // Opened on something else, it is gone.
+        viewer.show(three(), "f1");
+        assert!(viewer.said_rect(window()).is_none());
     }
 
     /// A long line is cut into rows of the width, each knowing which line it

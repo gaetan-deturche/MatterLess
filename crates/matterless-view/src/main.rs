@@ -4423,22 +4423,31 @@ impl App {
     /// pressed: stepping through them must not need the stream again, and
     /// whether there are others is what decides if it offers to.
     fn look_at(&mut self, post_id: &str, file_id: &str) {
-        let all = self
+        let post = self
             .stream
             .rows
             .iter()
             .chain(self.thread.iter().flat_map(|thread| thread.rows.iter()))
             .find_map(|row| match row {
                 Row::Post { post } | Row::Continuation { post } if post.post_id == post_id => {
-                    Some(matterless_view::stream::looking_at(post))
+                    Some(post.clone())
                 }
                 _ => None,
-            })
+            });
+        let all = post
+            .as_ref()
+            .map(matterless_view::stream::looking_at)
             .unwrap_or_default();
         // A fetch still out for the last gallery lands in memory all the same.
         self.preloading = None;
         self.preload_tried.clear();
         if let Some(one) = self.viewer.show(all, file_id) {
+            if let Some(post) = post.as_ref() {
+                self.viewer
+                    .tell(post, self.stream.theme, self.stream.custom.clone());
+                let window = self.window_rect();
+                self.viewer.measure(&mut self.fonts, window);
+            }
             self.fetch_looked(&one);
         }
     }
@@ -6079,6 +6088,7 @@ impl App {
         // other and go through the same asked set.
         wanted.extend(self.picker.wants());
         wanted.extend(self.naming.wants());
+        wanted.extend(self.viewer.faces());
         wanted.extend(self.profile.wants());
         wanted.extend(self.tooltip.wants());
         wanted.extend(self.rail.wants());
@@ -8220,8 +8230,10 @@ impl App {
         // The viewer first of all and alone: it covers the window, so nothing
         // behind it may take the same press or the same key.
         if self.viewer.open() {
+            let window = self.window_rect();
+            self.viewer.measure(&mut self.fonts, window);
             let mut input = std::mem::take(&mut self.input);
-            let did = self.viewer.react(&input, self.window_rect());
+            let did = self.viewer.react(&input, window);
             match did {
                 Some(matterless_view::viewer::Did::Close) => {
                     self.viewer.hide();
@@ -8231,6 +8243,32 @@ impl App {
                         view.stop_showing();
                     }
                     input.focus_on(composer::NAME);
+                }
+                Some(matterless_view::viewer::Did::Go(post_id)) => {
+                    self.viewer.hide();
+                    self.looked_moving = Default::default();
+                    self.film = None;
+                    if let Some(view) = self.view.as_mut() {
+                        view.stop_showing();
+                    }
+                    input.focus_on(composer::NAME);
+                    self.input = input;
+                    let channel_id = self
+                        .store
+                        .as_ref()
+                        .and_then(|store| store.post(&post_id).ok().flatten())
+                        .map(|post| post.channel_id);
+                    if let Some(channel_id) = channel_id {
+                        self.press(
+                            matterless_layout::row::Press::Post {
+                                channel_id,
+                                post_id,
+                            },
+                            None,
+                        );
+                    }
+                    self.redraw();
+                    return;
                 }
                 Some(matterless_view::viewer::Did::Show(one)) => {
                     // The last one's texture goes now rather than when the next
@@ -10192,6 +10230,7 @@ impl App {
         // are always over whatever they are about.
         if self.viewer.open() {
             let window = self.window_rect();
+            self.viewer.measure(&mut self.fonts, window);
             scene.clip_to(0.0, 0.0, self.size.0 as f32, self.size.1 as f32);
             let mut canvas = Canvas {
                 scene: &mut scene,
