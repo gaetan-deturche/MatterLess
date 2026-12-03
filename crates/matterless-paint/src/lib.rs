@@ -1097,12 +1097,19 @@ impl Painter {
                         let Some(id) = custom.get(name) else {
                             continue;
                         };
+                        // Asked for at the size it is drawn, or a large one
+                        // is the small picture stretched.
+                        let side = block.emoji_side(theme);
+                        let key = match side == theme.emoji_size as u32 {
+                            true => format!("emoji/{id}"),
+                            false => format!("emoji/{id}@{side}"),
+                        };
                         pieces.push(Piece::Image {
                             x: left,
                             y: top,
                             width,
                             height: width,
-                            key: format!("emoji/{id}"),
+                            key,
                             radius: 0.0,
                         });
                     }
@@ -1405,7 +1412,7 @@ impl Painter {
         let line_height = if block.kind == Kind::Code {
             theme.code_line_height
         } else {
-            theme.line_height
+            block.line_height(theme)
         };
         let mut buffer = Buffer::new(fonts.system_mut(), Metrics::new(block.size, line_height));
         let mut shaped = buffer.borrow_with(fonts.system_mut());

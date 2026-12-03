@@ -2390,14 +2390,12 @@ impl Stream {
                     }
                 }
                 if let Some(laid) = self.laid.get(index) {
-                    for name in laid
-                        .blocks
-                        .iter()
-                        .flat_map(|block| &block.spans)
-                        .filter_map(|span| span.emoji.as_ref())
-                    {
-                        if let Some(id) = self.custom.get(name) {
-                            wanted.push((emoji_key(id), side, side));
+                    for block in &laid.blocks {
+                        let large = block.emoji_side(&self.theme);
+                        for name in block.spans.iter().filter_map(|span| span.emoji.as_ref()) {
+                            if let Some(id) = self.custom.get(name) {
+                                wanted.push((emoji_sized(id, large, side), large, large));
+                            }
                         }
                     }
                 }
@@ -3896,6 +3894,15 @@ pub const EMOJI_SHOWN: u32 = 56;
 /// same file on the disk, as `avatar_key_sized` is.
 pub fn emoji_key_sized(emoji_id: &str, side: u32) -> String {
     format!("{}@{side}", emoji_key(emoji_id))
+}
+
+/// The name a custom emoji in a line is drawn under at `side`, `usual` being
+/// the side every ordinary line asks for.
+pub fn emoji_sized(emoji_id: &str, side: u32, usual: u32) -> String {
+    match side == usual {
+        true => emoji_key(emoji_id),
+        false => emoji_key_sized(emoji_id, side),
+    }
 }
 
 #[cfg(test)]

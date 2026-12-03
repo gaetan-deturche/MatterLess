@@ -222,6 +222,7 @@ impl Theme {
             self.attached_size,
             self.attached_padding,
             self.gutter,
+            JUMBO,
         ];
         let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
         for number in numbers {
@@ -297,6 +298,18 @@ pub struct Block {
     /// The width the spans were wrapped to. A renderer that wraps to anything
     /// else draws a different number of lines than the layout reserved.
     pub wrap: f32,
+}
+
+impl Block {
+    /// The line its words are set on, which grows with them.
+    pub fn line_height(&self, theme: &Theme) -> f32 {
+        line_height_at(self.size, theme)
+    }
+
+    /// The side a custom emoji in it is drawn at.
+    pub fn emoji_side(&self, theme: &Theme) -> u32 {
+        (theme.emoji_size * self.size.max(theme.body_size) / theme.body_size).round() as u32
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -431,6 +444,58 @@ const EMOJI_ROOM: usize = 4;
 /// leave the picture straddling two lines.
 const NBSP: &str = "\u{00A0}";
 
+/// How much larger a message made only of emoji is set: Mattermost shows one
+/// at 32px against its 14px body.
+pub const JUMBO: f32 = 2.0;
+
+/// The line words of `size` are set on: the body's, unless they are larger
+/// than the body, which only a message made of emoji is.
+fn line_height_at(size: f32, theme: &Theme) -> f32 {
+    match size > theme.body_size {
+        true => (theme.line_height * size / theme.body_size).round(),
+        false => theme.line_height,
+    }
+}
+
+/// Whether a message is nothing but emoji, with at least one of them.
+fn emoji_only(nodes: &[Node]) -> bool {
+    let mut any = false;
+    let alone = nodes.iter().all(|node| match node {
+        Node::Paragraph { children } => children.iter().all(|child| match child {
+            Node::Emoji { .. } => {
+                any = true;
+                true
+            }
+            Node::Text { value } => value.chars().all(|character| {
+                let pictured = pictographic(character);
+                any |= pictured;
+                pictured || character.is_whitespace() || joins_emoji(character)
+            }),
+            Node::SoftBreak | Node::HardBreak => true,
+            _ => false,
+        }),
+        _ => false,
+    });
+    alone && any
+}
+
+/// A character drawn as an emoji when typed as itself rather than by name.
+fn pictographic(character: char) -> bool {
+    matches!(
+        character as u32,
+        0x1F000..=0x1FAFF | 0x2600..=0x27BF | 0x2300..=0x23FF | 0x2B05..=0x2B55 | 0x3030 | 0x303D
+    )
+}
+
+/// What holds an emoji together without being one: the joiner, the
+/// presentation selectors, a keycap, a flag's tags.
+fn joins_emoji(character: char) -> bool {
+    matches!(
+        character as u32,
+        0x200D | 0xFE0E | 0xFE0F | 0x20E3 | 0xE0020..=0xE007F
+    )
+}
+
 /// A hair of room, put either side of a tag so its ground has somewhere to go.
 ///
 /// The ground behind a mention reaches past its letters, and it was reaching
@@ -505,6 +570,7 @@ fn flow(
     width: f32,
     mut y: f32,
     theme: &Theme,
+    size: f32,
     opened: bool,
     said: &str,
     blocks: &mut Vec<Block>,
@@ -564,8 +630,8 @@ fn flow(
         };
         let x = inset + line.indent * theme.indent;
         let wrap = inset + width - x;
-        let count = line_count(fonts, &line, wrap, theme);
-        let height = count as f32 * theme.line_height;
+        let count = line_count(fonts, &line, wrap, size, theme);
+        let height = count as f32 * line_height_at(size, theme);
         // In the room the indent already made, at the same height as the first
         // line of the item -- so the words wrap under themselves rather than
         // under the dot, which is what a hanging indent is.
@@ -584,7 +650,6 @@ fn flow(
         // A heading is not bigger, only heavier: `.heading { font-weight:
         // 600 }` and nothing about size. Scaling it by 1.15 made every `#` in
         // a message louder than the app draws it.
-        let size = theme.body_size;
         blocks.push(Block {
             y,
             x,
@@ -630,7 +695,7 @@ fn words(
         marker: String::new(),
         tight: false,
     };
-    let count = line_count(fonts, &line, width, theme);
+    let count = line_count(fonts, &line, width, theme.body_size, theme);
     let height = count as f32 * theme.line_height;
     blocks.push(Block {
         y,
@@ -717,6 +782,7 @@ fn field_cell(
         width,
         y,
         theme,
+        theme.body_size,
         opened,
         said,
         blocks,
@@ -1300,12 +1366,11 @@ fn attrs_for(bold: bool, italic: bool, mono: bool) -> Attrs<'static> {
 }
 
 /// Lays out one paragraph of mixed styles and answers how many lines it takes.
-fn line_count(fonts: &mut Fonts, line: &Line, width: f32, theme: &Theme) -> usize {
+fn line_count(fonts: &mut Fonts, line: &Line, width: f32, size: f32, theme: &Theme) -> usize {
     if line.spans.is_empty() {
         return 1;
     }
-    let size = theme.body_size;
-    let metrics = Metrics::new(size, theme.line_height);
+    let metrics = Metrics::new(size, line_height_at(size, theme));
     let mut buffer = Buffer::new(&mut fonts.system, metrics);
     let mut buffer = buffer.borrow_with(&mut fonts.system);
     buffer.set_size(Some(width), None);
@@ -1555,6 +1620,11 @@ pub fn lay_out_opened(fonts: &mut Fonts, row: &Row, theme: &Theme, opened: bool)
     // Which message a "show the rest" would be about.
     let said = post.map(|post| post.post_id.as_str()).unwrap_or_default();
 
+    // Set large when it is nothing but emoji, as Mattermost sets it.
+    let size = match emoji_only(nodes) {
+        true => theme.body_size * JUMBO,
+        false => theme.body_size,
+    };
     y = flow(
         fonts,
         nodes,
@@ -1562,6 +1632,7 @@ pub fn lay_out_opened(fonts: &mut Fonts, row: &Row, theme: &Theme, opened: bool)
         theme.text_width(),
         y,
         theme,
+        size,
         opened,
         said,
         &mut blocks,
@@ -1697,6 +1768,7 @@ pub fn lay_out_opened(fonts: &mut Fonts, row: &Row, theme: &Theme, opened: bool)
                 theme.text_width(),
                 y,
                 theme,
+                theme.body_size,
                 opened,
                 said,
                 &mut blocks,
@@ -1771,6 +1843,7 @@ pub fn lay_out_opened(fonts: &mut Fonts, row: &Row, theme: &Theme, opened: bool)
                 inner,
                 y,
                 theme,
+                theme.body_size,
                 opened,
                 said,
                 &mut blocks,
@@ -2856,6 +2929,54 @@ mod tests {
     /// block of the message by the same gap that separates every other pair of
     /// blocks, so a message without a header is shorter by both. And by the
     /// padding it does not carry either -- a run of short messages read as
+    /// A message of nothing but emoji is set large, as Mattermost sets it,
+    /// and one with a word in it is not.
+    #[test]
+    fn a_message_of_only_emoji_is_set_large() {
+        let mut fonts = Fonts::new();
+        let theme = Theme::default();
+        let text_block = |nodes: Vec<Node>, fonts: &mut Fonts| {
+            lay_out(fonts, &Row::Continuation { post: post(nodes) }, &theme)
+                .blocks
+                .into_iter()
+                .find(|block| block.kind == Kind::Text)
+                .expect("no text")
+        };
+        let named = Node::Emoji {
+            name: "partyparrot".into(),
+            unicode: None,
+        };
+        let large = text_block(
+            vec![Node::Paragraph {
+                children: vec![
+                    named.clone(),
+                    Node::Text {
+                        value: " \u{1F44D}\u{1F3FD} \u{1F468}\u{200D}\u{1F4BB}".into(),
+                    },
+                ],
+            }],
+            &mut fonts,
+        );
+        assert_eq!(large.size, theme.body_size * JUMBO);
+        assert_eq!(large.height, large.line_height(&theme));
+        assert!(large.height > theme.line_height);
+        assert_eq!(large.emoji_side(&theme), (theme.emoji_size * JUMBO) as u32);
+        let said = text_block(
+            vec![Node::Paragraph {
+                children: vec![
+                    named,
+                    Node::Text {
+                        value: " nice".into(),
+                    },
+                ],
+            }],
+            &mut fonts,
+        );
+        assert_eq!(said.size, theme.body_size);
+        assert_eq!(said.height, theme.line_height);
+        assert_eq!(said.emoji_side(&theme), theme.emoji_size as u32);
+    }
+
     /// five separate things at a full row's padding each.
     #[test]
     fn a_continuation_is_shorter_by_its_header() {

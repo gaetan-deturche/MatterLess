@@ -516,14 +516,17 @@ impl Viewer {
         )];
         let side = said.theme.emoji_size as u32;
         if let Some((_, laid)) = said.laid.as_ref() {
-            wanted.extend(
-                laid.blocks
-                    .iter()
-                    .flat_map(|block| &block.spans)
-                    .filter_map(|span| span.emoji.as_ref())
-                    .filter_map(|name| said.custom.get(name))
-                    .map(|id| (crate::stream::emoji_key(id), side, side)),
-            );
+            for block in &laid.blocks {
+                let large = block.emoji_side(&said.theme);
+                wanted.extend(
+                    block
+                        .spans
+                        .iter()
+                        .filter_map(|span| span.emoji.as_ref())
+                        .filter_map(|name| said.custom.get(name))
+                        .map(|id| (crate::stream::emoji_sized(id, large, side), large, large)),
+                );
+            }
         }
         wanted
     }
