@@ -199,8 +199,8 @@ pub const AHEAD: usize = 2;
 /// How soon to look again for a frame its thread has not finished.
 const BEHIND: Duration = Duration::from_millis(5);
 
-/// A picture too long to hold decoded, played from a thread decoding it a few
-/// frames ahead of the one showing.
+/// A picture too long to hold decoded, played from the thread every such
+/// picture shares, which decodes it a few frames ahead of the one showing.
 ///
 /// A GIF in a message. Held whole, a screen recording was hundreds of
 /// megabytes, and the frames dropped to fit it played at a few a second. The
@@ -211,6 +211,9 @@ const BEHIND: Duration = Duration::from_millis(5);
 #[derive(Debug)]
 pub struct Stream {
     frames: std::sync::mpsc::Receiver<(Vec<u8>, Duration)>,
+    /// Tells the thread there is room for another frame, or that this one is
+    /// let go: it sleeps until one or the other.
+    nudge: std::sync::mpsc::Sender<()>,
     /// The next frame, taken off the thread to see whether there is one.
     waiting: std::cell::RefCell<Option<(Vec<u8>, Duration)>>,
     pub width: u32,
@@ -229,11 +232,13 @@ impl Stream {
         width: u32,
         height: u32,
         frames: std::sync::mpsc::Receiver<(Vec<u8>, Duration)>,
+        nudge: std::sync::mpsc::Sender<()>,
         file: usize,
         now: Instant,
     ) -> Self {
         Self {
             frames,
+            nudge,
             waiting: Default::default(),
             width,
             height,
@@ -249,7 +254,10 @@ impl Stream {
         let mut waiting = self.waiting.borrow_mut();
         if waiting.is_none() && !self.over.get() {
             match self.frames.try_recv() {
-                Ok(frame) => *waiting = Some(frame),
+                Ok(frame) => {
+                    *waiting = Some(frame);
+                    let _ = self.nudge.send(());
+                }
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => self.over.set(true),
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
             }
@@ -297,7 +305,19 @@ impl Stream {
     }
 
     fn bytes(&self) -> usize {
-        self.width as usize * self.height as usize * 4 * (AHEAD + 1) + self.file
+        // The frames queued, the one the thread holds for room, and the one
+        // waiting here.
+        self.width as usize * self.height as usize * 4 * (AHEAD + 2) + self.file
+    }
+}
+
+impl Drop for Stream {
+    /// Lets go of the frames before saying so, or the thread would wake to a
+    /// queue still held and go back to sleep with the file.
+    fn drop(&mut self) {
+        let (_, gone) = std::sync::mpsc::sync_channel(0);
+        drop(std::mem::replace(&mut self.frames, gone));
+        let _ = self.nudge.send(());
     }
 }
 
@@ -477,7 +497,29 @@ mod played {
 
     fn played(now: Instant) -> (std::sync::mpsc::SyncSender<(Vec<u8>, Duration)>, Stream) {
         let (into, frames) = std::sync::mpsc::sync_channel(AHEAD);
-        (into, Stream::new(4, 4, frames, 0, now))
+        let (nudge, _) = std::sync::mpsc::channel();
+        (into, Stream::new(4, 4, frames, nudge, 0, now))
+    }
+
+    /// The shared thread is told when a frame is taken, which is room for
+    /// the next, and when a picture is let go, after its queue is.
+    #[test]
+    fn the_thread_hears_of_room_and_of_letting_go() {
+        let now = Instant::now();
+        let (into, frames) = std::sync::mpsc::sync_channel(AHEAD);
+        let (nudge, nudged) = std::sync::mpsc::channel();
+        let mut stream = Stream::new(4, 4, frames, nudge, 0, now);
+        into.send((vec![1; 64], Duration::from_millis(100)))
+            .unwrap();
+        assert!(nudged.try_recv().is_err(), "nothing taken yet");
+        assert_eq!(stream.take(now), Some(vec![1; 64]));
+        assert!(nudged.try_recv().is_ok(), "room for another");
+        drop(stream);
+        assert!(nudged.try_recv().is_ok(), "let go");
+        assert!(matches!(
+            into.try_send((vec![2; 64], Duration::ZERO)),
+            Err(std::sync::mpsc::TrySendError::Disconnected(_))
+        ));
     }
 
     /// Each frame lasts its delay from when it went up, and none goes up

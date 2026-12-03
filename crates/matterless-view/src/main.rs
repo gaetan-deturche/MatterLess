@@ -2175,6 +2175,7 @@ impl App {
                 width,
                 height,
                 frames,
+                nudge,
                 file,
             } => {
                 println!("{key} moves, played as it is decoded");
@@ -2184,6 +2185,7 @@ impl App {
                         width,
                         height,
                         frames,
+                        nudge,
                         file,
                         std::time::Instant::now(),
                     ),

@@ -207,6 +207,8 @@ pub enum Update {
         width: u32,
         height: u32,
         frames: std::sync::mpsc::Receiver<(Vec<u8>, std::time::Duration)>,
+        /// Wakes the thread when a frame is taken or the picture let go.
+        nudge: std::sync::mpsc::Sender<()>,
         /// The size of the file the thread holds.
         file: usize,
     },
@@ -2610,11 +2612,41 @@ mod tests {
             super::frames_within(&gif, 32, 32, 2 * 32 * 32 * 4),
             super::Moves::Long
         ));
-        let frames = super::play(gif, 32, 32).expect("a thread");
-        let played: Vec<Vec<u8>> = (0..8).map(|_| frames.recv().expect("a frame").0).collect();
+        let played = super::play(&gif, 32, 32).expect("the thread");
+        let played: Vec<Vec<u8>> = (0..8).map(|_| take(&played)).collect();
         assert_eq!(played[..4], played[4..], "round again");
         assert_ne!(played[0], played[1], "every frame, none dropped");
         assert!(played.iter().all(|pixels| pixels.len() == 32 * 32 * 4));
+    }
+
+    /// A frame off the shared thread, as the window takes one: then a nudge,
+    /// because there is room for the next.
+    fn take(
+        (frames, nudge): &(
+            std::sync::mpsc::Receiver<super::Frame>,
+            std::sync::mpsc::Sender<()>,
+        ),
+    ) -> Vec<u8> {
+        let frame = frames
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("a frame");
+        nudge.send(()).expect("the thread");
+        frame.0
+    }
+
+    /// Two long GIFs take turns on the one thread, and one let go leaves the
+    /// other playing.
+    #[test]
+    fn long_gifs_share_the_one_thread() {
+        let first = super::play(&a_gif(4, 32, 32), 32, 32).expect("the thread");
+        let second = super::play(&a_gif(3, 24, 24), 24, 24).expect("the thread");
+        for _ in 0..5 {
+            assert_eq!(take(&first).len(), 32 * 32 * 4);
+            assert_eq!(take(&second).len(), 24 * 24 * 4);
+        }
+        drop(first);
+        let round: Vec<Vec<u8>> = (0..6).map(|_| take(&second)).collect();
+        assert_eq!(round[..3], round[3..], "still going round");
     }
 
     /// A GIF opened in the viewer comes with every frame at the size it is
@@ -3104,38 +3136,135 @@ fn scaled_frame(frame: image::Frame, width: u32, height: u32) -> (Vec<u8>, std::
     (rgba.into_raw(), delay)
 }
 
-/// Starts a thread decoding a GIF as it plays, round and round, a few frames
-/// ahead of the one showing. It ends when the window lets go of the other end.
+type Frame = (Vec<u8>, std::time::Duration);
+
+/// Plays a GIF on the shared thread, round and round, a few frames ahead of
+/// the one showing: its frames, and what to nudge the thread with.
 fn play(
-    bytes: Vec<u8>,
+    bytes: &[u8],
     width: u32,
     height: u32,
-) -> Option<std::sync::mpsc::Receiver<(Vec<u8>, std::time::Duration)>> {
-    use image::AnimationDecoder;
+) -> Option<(
+    std::sync::mpsc::Receiver<Frame>,
+    std::sync::mpsc::Sender<()>,
+)> {
+    let gifs = gifs()?;
     let (into, frames) = std::sync::mpsc::sync_channel(crate::moving::AHEAD);
-    std::thread::Builder::new()
-        .name("gif".to_string())
-        .spawn(move || {
-            loop {
-                let Ok(decoder) = image::codecs::gif::GifDecoder::new(std::io::Cursor::new(&bytes))
-                else {
-                    return;
-                };
-                let mut any = false;
-                for frame in decoder.into_frames() {
-                    let Ok(frame) = frame else { break };
-                    if into.send(scaled_frame(frame, width, height)).is_err() {
-                        return;
-                    }
-                    any = true;
-                }
-                if !any {
-                    return;
-                }
-            }
+    gifs.jobs
+        .send(Gif {
+            bytes: Arc::from(bytes),
+            width,
+            height,
+            into,
         })
         .ok()?;
-    Some(frames)
+    gifs.nudge.send(()).ok()?;
+    Some((frames, gifs.nudge.clone()))
+}
+
+/// The one thread every long GIF in a message is decoded on, and how to
+/// reach it.
+///
+/// One for all rather than one each: a thread is a handle and a stack whether
+/// or not it is doing anything, and a channel scrolled through leaves its
+/// pictures behind. Those on screen take turns, a frame at a time; one off
+/// screen takes no frames, so it costs its file and what is queued.
+struct Gifs {
+    jobs: std::sync::mpsc::Sender<Gif>,
+    nudge: std::sync::mpsc::Sender<()>,
+}
+
+/// A GIF handed to the shared thread.
+struct Gif {
+    bytes: Arc<[u8]>,
+    width: u32,
+    height: u32,
+    into: std::sync::mpsc::SyncSender<Frame>,
+}
+
+/// A GIF on the shared thread, where it is in its loop.
+struct Playing {
+    gif: Gif,
+    frames: Option<image::Frames<'static>>,
+    /// Decoded, waiting for room in the queue.
+    pending: Option<Frame>,
+}
+
+impl Playing {
+    /// The next frame, from the top again after the last. `None` for a file
+    /// with none to give.
+    fn decode(&mut self) -> Option<Frame> {
+        use image::AnimationDecoder;
+        // Where it is, then from the top: a file that goes wrong part way
+        // plays what came before.
+        for _ in 0..2 {
+            if self.frames.is_none() {
+                let reader = std::io::Cursor::new(self.gif.bytes.clone());
+                let decoder = image::codecs::gif::GifDecoder::new(reader).ok()?;
+                self.frames = Some(decoder.into_frames());
+            }
+            match self.frames.as_mut()?.next() {
+                Some(Ok(frame)) => {
+                    return Some(scaled_frame(frame, self.gif.width, self.gif.height));
+                }
+                _ => self.frames = None,
+            }
+        }
+        None
+    }
+}
+
+fn gifs() -> Option<&'static Gifs> {
+    static GIFS: std::sync::OnceLock<Option<Gifs>> = std::sync::OnceLock::new();
+    GIFS.get_or_init(|| {
+        let (jobs, handed) = std::sync::mpsc::channel();
+        let (nudge, nudged) = std::sync::mpsc::channel();
+        std::thread::Builder::new()
+            .name("gifs".to_string())
+            .spawn(move || decode_gifs(handed, nudged))
+            .ok()?;
+        Some(Gifs { jobs, nudge })
+    })
+    .as_ref()
+}
+
+/// The shared thread: a frame for every GIF with room for one, until none
+/// has, then asleep until a nudge.
+fn decode_gifs(handed: std::sync::mpsc::Receiver<Gif>, nudged: std::sync::mpsc::Receiver<()>) {
+    let mut playing: Vec<Playing> = Vec::new();
+    loop {
+        playing.extend(handed.try_iter().map(|gif| Playing {
+            gif,
+            frames: None,
+            pending: None,
+        }));
+        let mut moved = false;
+        playing.retain_mut(|one| {
+            let frame = match one.pending.take() {
+                Some(frame) => frame,
+                None => match one.decode() {
+                    Some(frame) => frame,
+                    None => return false,
+                },
+            };
+            match one.gif.into.try_send(frame) {
+                Ok(()) => {
+                    moved = true;
+                    true
+                }
+                Err(std::sync::mpsc::TrySendError::Full(frame)) => {
+                    one.pending = Some(frame);
+                    true
+                }
+                // Let go by the window.
+                Err(std::sync::mpsc::TrySendError::Disconnected(_)) => false,
+            }
+        });
+        if !moved && nudged.recv().is_err() {
+            return;
+        }
+        while nudged.try_recv().is_ok() {}
+    }
 }
 
 /// Decodes a picture to straight RGBA at its own size.
@@ -3229,12 +3358,13 @@ fn deliver(
             frames,
         }),
         Moves::Long => {
-            if let Some(frames) = play(bytes.to_vec(), width, height) {
+            if let Some((frames, nudge)) = play(bytes, width, height) {
                 wake.wake(Update::Played {
                     key: key.to_string(),
                     width: wide,
                     height: tall,
                     frames,
+                    nudge,
                     file: bytes.len(),
                 });
             }
