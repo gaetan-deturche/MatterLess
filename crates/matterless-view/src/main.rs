@@ -2170,6 +2170,25 @@ impl App {
                     ),
                 );
             }
+            Update::Played {
+                key,
+                width,
+                height,
+                frames,
+                file,
+            } => {
+                println!("{key} moves, played as it is decoded");
+                self.moving.play(
+                    &key,
+                    matterless_view::moving::Stream::new(
+                        width,
+                        height,
+                        frames,
+                        file,
+                        std::time::Instant::now(),
+                    ),
+                );
+            }
             // Straight to a texture of its own rather than into the atlas --
             // and only if it is still the one being looked at, since a reader
             // flicking through outruns the network.

@@ -200,6 +200,16 @@ pub enum Update {
         /// Every frame and how long it lasts, in order.
         frames: Vec<(Vec<u8>, std::time::Duration)>,
     },
+    /// A moving picture too long to hold decoded, played as a thread decodes
+    /// it: frames come down `frames`, round and round, as they are taken.
+    Played {
+        key: String,
+        width: u32,
+        height: u32,
+        frames: std::sync::mpsc::Receiver<(Vec<u8>, std::time::Duration)>,
+        /// The size of the file the thread holds.
+        file: usize,
+    },
     /// The picture a reader opened, full size, for a texture of its own.
     ///
     /// Apart from `Picture` because it does not go into the atlas: one of
@@ -2591,6 +2601,22 @@ mod tests {
         bytes
     }
 
+    /// A GIF in a message too long to hold is played as it is decoded, every
+    /// frame of it, round and round.
+    #[test]
+    fn a_long_gif_in_a_message_is_played_not_held() {
+        let gif = a_gif(4, 32, 32);
+        assert!(matches!(
+            super::frames_within(&gif, 32, 32, 2 * 32 * 32 * 4),
+            super::Moves::Long
+        ));
+        let frames = super::play(gif, 32, 32).expect("a thread");
+        let played: Vec<Vec<u8>> = (0..8).map(|_| frames.recv().expect("a frame").0).collect();
+        assert_eq!(played[..4], played[4..], "round again");
+        assert_ne!(played[0], played[1], "every frame, none dropped");
+        assert!(played.iter().all(|pixels| pixels.len() == 32 * 32 * 4));
+    }
+
     /// A GIF opened in the viewer comes with every frame at the size it is
     /// shown, so it plays there; a still picture comes with none.
     #[test]
@@ -2621,7 +2647,9 @@ mod tests {
     fn a_gif_frame_is_scaled_by_the_filter_it_replaced() {
         use image::AnimationDecoder;
         let gif = a_gif(3, 96, 64);
-        let ours = super::frames_of(&gif, 24, 16).expect("it moves");
+        let super::Moves::Held(ours) = super::frames_of(&gif, 24, 16) else {
+            panic!("it moves");
+        };
         let before: Vec<Vec<u8>> = image::codecs::gif::GifDecoder::new(std::io::Cursor::new(&gif))
             .expect("a gif")
             .into_frames()
@@ -3014,35 +3042,100 @@ mod tests {
 /// Scaled the same way `decode` scales, and frame by frame rather than as a
 /// whole: the frames go into one slot in the atlas, one after another, and a
 /// slot is one size.
-fn frames_of(bytes: &[u8], width: u32, height: u32) -> Option<Vec<(Vec<u8>, std::time::Duration)>> {
+fn frames_of(bytes: &[u8], width: u32, height: u32) -> Moves {
+    frames_within(bytes, width, height, HELD_BYTES)
+}
+
+fn frames_within(bytes: &[u8], width: u32, height: u32, most: usize) -> Moves {
     use image::AnimationDecoder;
     if kind_of(bytes) != "gif" {
-        return None;
+        return Moves::Not;
     }
-    let decoder = image::codecs::gif::GifDecoder::new(std::io::Cursor::new(bytes)).ok()?;
-    let mut reel = Reel::new(PREVIEW_REEL_BYTES);
+    let Ok(decoder) = image::codecs::gif::GifDecoder::new(std::io::Cursor::new(bytes)) else {
+        return Moves::Not;
+    };
+    let mut frames = Vec::new();
+    let mut held = 0;
     for frame in decoder.into_frames() {
         let Ok(frame) = frame else {
             // Whatever was read before the file went wrong is still a loop,
             // and a short loop is better than a still picture.
             break;
         };
-        let (numerator, denominator) = frame.delay().numer_denom_ms();
-        let delay = std::time::Duration::from_micros(
-            (u64::from(numerator) * 1000) / u64::from(denominator.max(1)).max(1),
-        );
-        let mut rgba = frame.into_buffer();
-        let wanted = shrunk_to(width, height, rgba.width(), rgba.height());
-        if (rgba.width(), rgba.height()) != wanted {
-            // The method, not `imageops::thumbnail`, for the reason `decode`
-            // gives -- and here it is paid once a frame.
-            rgba = image::DynamicImage::ImageRgba8(rgba)
-                .thumbnail_exact(wanted.0, wanted.1)
-                .into_rgba8();
+        let (pixels, delay) = scaled_frame(frame, width, height);
+        held += pixels.len();
+        if held > most {
+            return Moves::Long;
         }
-        reel.push(rgba.into_raw(), delay);
+        frames.push((pixels, delay));
     }
-    reel.finish()
+    match frames.len() > 1 {
+        true => Moves::Held(frames),
+        false => Moves::Not,
+    }
+}
+
+/// How a picture in a message moves.
+#[derive(Debug)]
+enum Moves {
+    /// It does not: one frame, or not a GIF.
+    Not,
+    /// Every frame, few enough to hold decoded.
+    Held(Vec<(Vec<u8>, std::time::Duration)>),
+    /// Too many to hold: decoded as it plays.
+    Long,
+}
+
+/// One frame of a GIF, scaled as `decode` scales, and how long it lasts.
+fn scaled_frame(frame: image::Frame, width: u32, height: u32) -> (Vec<u8>, std::time::Duration) {
+    let (numerator, denominator) = frame.delay().numer_denom_ms();
+    let delay = std::time::Duration::from_micros(
+        (u64::from(numerator) * 1000) / u64::from(denominator.max(1)).max(1),
+    );
+    let mut rgba = frame.into_buffer();
+    let wanted = shrunk_to(width, height, rgba.width(), rgba.height());
+    if (rgba.width(), rgba.height()) != wanted {
+        // The method, not `imageops::thumbnail`, for the reason `decode`
+        // gives -- and here it is paid once a frame.
+        rgba = image::DynamicImage::ImageRgba8(rgba)
+            .thumbnail_exact(wanted.0, wanted.1)
+            .into_rgba8();
+    }
+    (rgba.into_raw(), delay)
+}
+
+/// Starts a thread decoding a GIF as it plays, round and round, a few frames
+/// ahead of the one showing. It ends when the window lets go of the other end.
+fn play(
+    bytes: Vec<u8>,
+    width: u32,
+    height: u32,
+) -> Option<std::sync::mpsc::Receiver<(Vec<u8>, std::time::Duration)>> {
+    use image::AnimationDecoder;
+    let (into, frames) = std::sync::mpsc::sync_channel(crate::moving::AHEAD);
+    std::thread::Builder::new()
+        .name("gif".to_string())
+        .spawn(move || {
+            loop {
+                let Ok(decoder) = image::codecs::gif::GifDecoder::new(std::io::Cursor::new(&bytes))
+                else {
+                    return;
+                };
+                let mut any = false;
+                for frame in decoder.into_frames() {
+                    let Ok(frame) = frame else { break };
+                    if into.send(scaled_frame(frame, width, height)).is_err() {
+                        return;
+                    }
+                    any = true;
+                }
+                if !any {
+                    return;
+                }
+            }
+        })
+        .ok()?;
+    Some(frames)
 }
 
 /// Decodes a picture to straight RGBA at its own size.
@@ -3128,13 +3221,25 @@ fn deliver(
         height: tall,
         rgba,
     });
-    if let Some(frames) = moves {
-        wake.wake(Update::Moving {
+    match moves {
+        Moves::Held(frames) => wake.wake(Update::Moving {
             key: key.to_string(),
             width: wide,
             height: tall,
             frames,
-        });
+        }),
+        Moves::Long => {
+            if let Some(frames) = play(bytes.to_vec(), width, height) {
+                wake.wake(Update::Played {
+                    key: key.to_string(),
+                    width: wide,
+                    height: tall,
+                    frames,
+                    file: bytes.len(),
+                });
+            }
+        }
+        Moves::Not => {}
     }
 }
 
@@ -3193,8 +3298,10 @@ fn looked_key(file_id: &str, original: bool, linked: bool) -> String {
 /// spent.
 const REEL_BYTES: usize = 192 * 1024 * 1024;
 
-/// The same for a moving picture in a message, which is drawn small.
-const PREVIEW_REEL_BYTES: usize = 48 * 1024 * 1024;
+/// The most the frames of a moving picture in a message are held decoded.
+/// Past this it is decoded as it plays: an emoji is held, a screen recording
+/// is played.
+const HELD_BYTES: usize = 8 * 1024 * 1024;
 
 /// A moving picture's frames, kept within `budget` bytes by dropping every
 /// other frame whenever it would go over, and giving its time to the frame

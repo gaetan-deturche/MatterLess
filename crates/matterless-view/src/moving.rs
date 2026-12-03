@@ -28,6 +28,13 @@ use std::time::{Duration, Instant};
 const FLOOR: Duration = Duration::from_millis(20);
 const WHEN_UNSAID: Duration = Duration::from_millis(100);
 
+fn steady(delay: Duration) -> Duration {
+    match delay < FLOOR {
+        true => WHEN_UNSAID,
+        false => delay,
+    }
+}
+
 /// How much room all the moving pictures may take between them.
 ///
 /// An emoji is small -- sixty-four pixels square is sixteen kilobytes a frame
@@ -60,13 +67,7 @@ impl Reel {
     pub fn new(width: u32, height: u32, frames: Vec<(Vec<u8>, Duration)>, now: Instant) -> Self {
         let (frames, delays) = frames
             .into_iter()
-            .map(|(pixels, delay)| {
-                let delay = match delay < FLOOR {
-                    true => WHEN_UNSAID,
-                    false => delay,
-                };
-                (pixels, delay)
-            })
+            .map(|(pixels, delay)| (pixels, steady(delay)))
             .unzip();
         Self {
             frames,
@@ -192,10 +193,155 @@ impl Reel {
     }
 }
 
+/// How many frames a played picture is decoded ahead of the one showing.
+pub const AHEAD: usize = 2;
+
+/// How soon to look again for a frame its thread has not finished.
+const BEHIND: Duration = Duration::from_millis(5);
+
+/// A picture too long to hold decoded, played from a thread decoding it a few
+/// frames ahead of the one showing.
+///
+/// A GIF in a message. Held whole, a screen recording was hundreds of
+/// megabytes, and the frames dropped to fit it played at a few a second. The
+/// viewer still holds every frame: stepping and seeking have to be instant.
+///
+/// Each frame lasts its delay from when it went up, so a thread that falls
+/// behind slows the picture rather than skipping through it.
+#[derive(Debug)]
+pub struct Stream {
+    frames: std::sync::mpsc::Receiver<(Vec<u8>, Duration)>,
+    /// The next frame, taken off the thread to see whether there is one.
+    waiting: std::cell::RefCell<Option<(Vec<u8>, Duration)>>,
+    pub width: u32,
+    pub height: u32,
+    /// The file the thread is decoding, which it holds.
+    file: usize,
+    /// When the frame showing is over. `None` before the first.
+    until: Option<Instant>,
+    /// The thread has stopped: the file could not be read again.
+    over: std::cell::Cell<bool>,
+    seen: Instant,
+}
+
+impl Stream {
+    pub fn new(
+        width: u32,
+        height: u32,
+        frames: std::sync::mpsc::Receiver<(Vec<u8>, Duration)>,
+        file: usize,
+        now: Instant,
+    ) -> Self {
+        Self {
+            frames,
+            waiting: Default::default(),
+            width,
+            height,
+            file,
+            until: None,
+            over: Default::default(),
+            seen: now,
+        }
+    }
+
+    /// Whether the next frame has been decoded.
+    fn ready(&self) -> bool {
+        let mut waiting = self.waiting.borrow_mut();
+        if waiting.is_none() && !self.over.get() {
+            match self.frames.try_recv() {
+                Ok(frame) => *waiting = Some(frame),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => self.over.set(true),
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        waiting.is_some()
+    }
+
+    fn due(&self, now: Instant) -> bool {
+        self.until.is_none_or(|until| now >= until)
+    }
+
+    /// The next frame, once the one showing is over and it has been decoded.
+    fn take(&mut self, now: Instant) -> Option<Vec<u8>> {
+        if !self.due(now) || !self.ready() {
+            return None;
+        }
+        let (pixels, delay) = self.waiting.get_mut().take()?;
+        let delay = steady(delay);
+        // From when it was due, so a late look does not slow the loop -- but
+        // not after a spell off screen, which is not caught up on.
+        let from = match self.until {
+            Some(until) if now.saturating_duration_since(until) < delay => until,
+            _ => now,
+        };
+        self.until = Some(from + delay);
+        Some(pixels)
+    }
+
+    fn overdue(&self, now: Instant) -> bool {
+        self.due(now) && self.ready()
+    }
+
+    fn next(&self, now: Instant) -> Option<Instant> {
+        if let Some(until) = self.until.filter(|until| *until > now) {
+            return Some(until);
+        }
+        let ready = self.ready();
+        if self.over.get() {
+            return None;
+        }
+        Some(match ready {
+            true => now,
+            false => now + BEHIND,
+        })
+    }
+
+    fn bytes(&self) -> usize {
+        self.width as usize * self.height as usize * 4 * (AHEAD + 1) + self.file
+    }
+}
+
+/// One picture that moves, held whole or played as it is decoded.
+#[derive(Debug)]
+enum Mover {
+    Held(Reel),
+    Played(Stream),
+}
+
+impl Mover {
+    fn seen(&self) -> Instant {
+        match self {
+            Mover::Held(reel) => reel.seen,
+            Mover::Played(stream) => stream.seen,
+        }
+    }
+
+    fn bytes(&self) -> usize {
+        match self {
+            Mover::Held(reel) => reel.bytes(),
+            Mover::Played(stream) => stream.bytes(),
+        }
+    }
+
+    fn overdue(&self, now: Instant) -> bool {
+        match self {
+            Mover::Held(reel) => reel.at(now) != reel.shown,
+            Mover::Played(stream) => stream.overdue(now),
+        }
+    }
+
+    fn next(&self, now: Instant) -> Option<Instant> {
+        match self {
+            Mover::Held(reel) => reel.next(now),
+            Mover::Played(stream) => stream.next(now),
+        }
+    }
+}
+
 /// Every picture that moves, by the key it is drawn under.
 #[derive(Debug, Default)]
 pub struct Moving {
-    reels: std::collections::HashMap<String, Reel>,
+    reels: std::collections::HashMap<String, Mover>,
 }
 
 impl Moving {
@@ -205,12 +351,21 @@ impl Moving {
     /// picture dropped is a picture that stops moving, not one that
     /// disappears: the frame it was last left on is still in the atlas.
     pub fn keep(&mut self, key: &str, reel: Reel) {
-        self.reels.insert(key.to_string(), reel);
-        while self.reels.values().map(Reel::bytes).sum::<usize>() > ROOM && self.reels.len() > 1 {
+        self.put(key, Mover::Held(reel));
+    }
+
+    /// Takes a picture played as it is decoded, as `keep` takes one held.
+    pub fn play(&mut self, key: &str, stream: Stream) {
+        self.put(key, Mover::Played(stream));
+    }
+
+    fn put(&mut self, key: &str, mover: Mover) {
+        self.reels.insert(key.to_string(), mover);
+        while self.reels.values().map(Mover::bytes).sum::<usize>() > ROOM && self.reels.len() > 1 {
             let Some(oldest) = self
                 .reels
                 .iter()
-                .min_by_key(|(_, reel)| reel.seen)
+                .min_by_key(|(_, mover)| mover.seen())
                 .map(|(key, _)| key.clone())
             else {
                 break;
@@ -225,11 +380,17 @@ impl Moving {
 
     /// One of them, to be played, paused or moved through.
     pub fn reel(&self, key: &str) -> Option<&Reel> {
-        self.reels.get(key)
+        match self.reels.get(key) {
+            Some(Mover::Held(reel)) => Some(reel),
+            _ => None,
+        }
     }
 
     pub fn reel_mut(&mut self, key: &str) -> Option<&mut Reel> {
-        self.reels.get_mut(key)
+        match self.reels.get_mut(key) {
+            Some(Mover::Held(reel)) => Some(reel),
+            _ => None,
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -253,10 +414,20 @@ impl Moving {
         drawn: impl Fn(&str) -> bool,
     ) -> Vec<(String, u32, u32, Vec<u8>)> {
         let mut ready = Vec::new();
-        for (key, reel) in &mut self.reels {
+        for (key, mover) in &mut self.reels {
             if !drawn(key) {
                 continue;
             }
+            let reel = match mover {
+                Mover::Held(reel) => reel,
+                Mover::Played(stream) => {
+                    stream.seen = now;
+                    if let Some(frame) = stream.take(now) {
+                        ready.push((key.clone(), stream.width, stream.height, frame));
+                    }
+                    continue;
+                }
+            };
             reel.seen = now;
             let want = reel.at(now);
             if want == reel.shown {
@@ -284,7 +455,7 @@ impl Moving {
     pub fn overdue(&self, now: Instant, drawn: impl Fn(&str) -> bool) -> bool {
         self.reels
             .iter()
-            .any(|(key, reel)| drawn(key) && reel.at(now) != reel.shown)
+            .any(|(key, mover)| drawn(key) && mover.overdue(now))
     }
 
     /// When the window next has to wake to keep something moving.
@@ -295,8 +466,72 @@ impl Moving {
         self.reels
             .iter()
             .filter(|(key, _)| drawn(key))
-            .filter_map(|(_, reel)| reel.next(now))
+            .filter_map(|(_, mover)| mover.next(now))
             .min()
+    }
+}
+
+#[cfg(test)]
+mod played {
+    use super::*;
+
+    fn played(now: Instant) -> (std::sync::mpsc::SyncSender<(Vec<u8>, Duration)>, Stream) {
+        let (into, frames) = std::sync::mpsc::sync_channel(AHEAD);
+        (into, Stream::new(4, 4, frames, 0, now))
+    }
+
+    /// Each frame lasts its delay from when it went up, and none goes up
+    /// before it has been decoded.
+    #[test]
+    fn a_played_frame_lasts_its_delay() {
+        let now = Instant::now();
+        let (into, mut stream) = played(now);
+        assert!(!stream.overdue(now), "nothing decoded yet");
+        assert_eq!(
+            stream.next(now),
+            Some(now + BEHIND),
+            "so it looks again soon"
+        );
+        into.send((vec![1; 64], Duration::from_millis(100)))
+            .unwrap();
+        into.send((vec![2; 64], Duration::from_millis(100)))
+            .unwrap();
+        assert!(stream.overdue(now));
+        assert_eq!(stream.take(now), Some(vec![1; 64]));
+        assert_eq!(stream.take(now + Duration::from_millis(50)), None);
+        assert_eq!(stream.next(now), Some(now + Duration::from_millis(100)));
+        let late = now + Duration::from_millis(110);
+        assert_eq!(stream.take(late), Some(vec![2; 64]));
+        // Timed from when it was due, so a late look does not slow the loop.
+        assert_eq!(stream.until, Some(now + Duration::from_millis(200)));
+    }
+
+    /// A thread that has stopped asks for nothing more.
+    #[test]
+    fn a_stopped_thread_stops_the_wakes() {
+        let now = Instant::now();
+        let (into, stream) = played(now);
+        drop(into);
+        assert!(!stream.overdue(now));
+        assert_eq!(stream.next(now), None);
+    }
+
+    /// Played pictures go through `Moving` like held ones, only while drawn,
+    /// and have nothing to seek through.
+    #[test]
+    fn a_played_picture_moves_only_while_drawn() {
+        let now = Instant::now();
+        let (into, stream) = played(now);
+        into.send((vec![1; 64], Duration::from_millis(100)))
+            .unwrap();
+        let mut moving = Moving::default();
+        moving.play("file/gif", stream);
+        assert!(moving.due(now, |_| false).is_empty());
+        assert!(moving.reel("file/gif").is_none());
+        assert_eq!(
+            moving.due(now, |_| true),
+            vec![("file/gif".to_string(), 4, 4, vec![1; 64])]
+        );
     }
 }
 
