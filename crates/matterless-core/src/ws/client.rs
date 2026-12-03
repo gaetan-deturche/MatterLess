@@ -302,8 +302,16 @@ impl WsSession {
             self.highest_seq = self.highest_seq.max(seq);
         }
 
-        let Some(parsed) = event::parse(&envelope)? else {
-            return Ok(());
+        // One event the server shaped differently is that event lost, not the
+        // connection: a poll vote's frame took the socket down with it.
+        let parsed = match event::parse(&envelope) {
+            Ok(Some(parsed)) => parsed,
+            Ok(None) => return Ok(()),
+            Err(error) => {
+                tracing::warn!(%error, event = ?envelope.event, "unreadable websocket event");
+                eprintln!("unreadable {:?} event: {error}", envelope.event);
+                return Ok(());
+            }
         };
 
         if let Event::Hello(hello) = &parsed {
@@ -373,4 +381,29 @@ fn rand_u16() -> u16 {
         .map(|elapsed| elapsed.subsec_nanos())
         .unwrap_or(0);
     (nanos ^ (nanos >> 16)) as u16
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An event that will not decode is passed over and the socket stays up,
+    /// and the next one still arrives.
+    #[tokio::test]
+    async fn an_unreadable_event_does_not_end_the_connection() {
+        let base = Url::parse("https://example.invalid").unwrap();
+        let mut session = WsSession::new(&base, AuthToken::Session("t".into())).unwrap();
+        let (signals, mut heard) = mpsc::channel(4);
+        let broken = r#"{"event": "post_edited", "data": {"post": "{\"id\": 7}"}, "seq": 1}"#;
+        session
+            .handle_frame(broken, &None, &signals)
+            .await
+            .expect("the connection ended");
+        let fine = r#"{"event": "typing", "data": {"user_id": "u"}, "broadcast": {"channel_id": "c"}, "seq": 2}"#;
+        session.handle_frame(fine, &None, &signals).await.unwrap();
+        match heard.try_recv() {
+            Ok(Signal::Event { seq, .. }) => assert_eq!(seq, 2),
+            other => panic!("expected the typing event, got {other:?}"),
+        }
+    }
 }

@@ -2204,7 +2204,10 @@ async fn run(
                 let Some(signal) = signal else { break };
                 match signal {
                     Signal::Connected { .. } => wake.wake(Update::Connected(true)),
-                    Signal::Disconnected { .. } => wake.wake(Update::Connected(false)),
+                    Signal::Disconnected { reason } => {
+                        eprintln!("socket lost: {reason}");
+                        wake.wake(Update::Connected(false));
+                    }
                     // The socket came back without resuming, so history has a
                     // hole: the channel list again, for where each conversation
                     // now ends, and what each missed fetched from there.
