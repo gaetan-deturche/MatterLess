@@ -465,6 +465,15 @@ fn line_height_at(size: f32, theme: &Theme) -> f32 {
     }
 }
 
+/// A system message whose own words say more than a summary would: the old
+/// and new header, purpose or name.
+fn told_in_full(post_type: &str) -> bool {
+    matches!(
+        post_type,
+        "system_header_change" | "system_purpose_change" | "system_displayname_change"
+    )
+}
+
 /// Whether a message is nothing but emoji, with at least one of them.
 fn emoji_only(nodes: &[Node]) -> bool {
     let mut any = false;
@@ -1502,6 +1511,42 @@ pub fn lay_out_opened(fonts: &mut Fonts, row: &Row, theme: &Theme, opened: bool)
         // recent history is all joins and leaves drew as a column of date
         // separators with nothing under them -- which reads as messages having
         // gone missing rather than as nobody having said anything since 2024.
+        // A change to the channel says what it was and what it became, in
+        // the server's own sentence: its links pressable, and wrapped, because
+        // a header is a line of links that runs far past one line.
+        Row::System {
+            post_type, nodes, ..
+        } if told_in_full(post_type) && !nodes.is_empty() => {
+            let mut pieces = Vec::new();
+            lines_of(nodes, 0.0, &mut pieces);
+            let mut y = theme.row_padding;
+            for piece in pieces {
+                let Piece::Line(mut line) = piece else {
+                    continue;
+                };
+                for span in &mut line.spans {
+                    span.italic = true;
+                    span.faint = true;
+                }
+                let count = line_count(fonts, &line, theme.text_width(), theme.system_size, theme);
+                let height = count as f32 * theme.line_height;
+                blocks.push(Block {
+                    y,
+                    x: 0.0,
+                    height,
+                    lines: count,
+                    kind: Kind::Text,
+                    spans: line.spans,
+                    size: theme.system_size,
+                    wrap: theme.text_width(),
+                });
+                y += height;
+            }
+            return RowLayout {
+                height: y + theme.row_padding,
+                blocks,
+            };
+        }
         Row::System { .. } | Row::DeletedRoot { .. } => {
             let text = match row {
                 Row::System { text, .. } => text.clone(),
@@ -3462,6 +3507,52 @@ mod tests {
     /// the words were missing, so a channel whose last two years are joins and
     /// leaves drew as a stack of date separators with gaps under them. The
     /// sentence is already built for the shell -- this only has to draw it.
+    #[test]
+    fn a_header_change_says_what_it_was_and_became() {
+        let mut fonts = Fonts::new();
+        let theme = Theme {
+            width: 320.0,
+            ..Theme::default()
+        };
+        let message = "ada updated the channel header from: [Board](https://example.com/a) | \
+                       [Sheet](https://example.com/b) to: [Review](https://example.com/c)";
+        let laid = lay_out(
+            &mut fonts,
+            &Row::System {
+                post_id: "p1".into(),
+                post_type: "system_header_change".into(),
+                nodes: matterless_render::markdown::parse(message),
+                text: "ada updated the channel header".into(),
+            },
+            &theme,
+        );
+        let said: String = laid
+            .blocks
+            .iter()
+            .flat_map(|block| &block.spans)
+            .map(|span| span.text.as_str())
+            .collect();
+        assert!(said.contains("from: Board | Sheet to: Review"), "{said}");
+        assert!(
+            laid.blocks
+                .iter()
+                .flat_map(|block| &block.spans)
+                .any(|span| span.press.is_some()),
+            "its links can be pressed"
+        );
+        assert!(
+            laid.blocks
+                .iter()
+                .all(|block| block.size == theme.system_size)
+        );
+        let lines: usize = laid.blocks.iter().map(|block| block.lines).sum();
+        assert!(lines > 1, "a long one wraps");
+        assert_eq!(
+            laid.height,
+            lines as f32 * theme.line_height + theme.row_padding * 2.0
+        );
+    }
+
     #[test]
     fn a_system_row_carries_the_sentence_it_was_given() {
         let mut fonts = Fonts::new();
