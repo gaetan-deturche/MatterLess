@@ -1959,7 +1959,13 @@ impl App {
                 self.relayout();
                 self.redraw();
             }
-            Update::Discovered { query, found } => self.switcher.offer(&query, found),
+            // The list rebuilt with it now: it otherwise waited for the next
+            // keystroke, so a join list opened empty and stayed that way.
+            Update::Discovered { query, found } => {
+                self.switcher.offer(&query, found);
+                self.switcher.narrow(&self.sidebar.entries);
+                self.redraw();
+            }
             Update::Reached { channel_id } => {
                 // Joined: a channel of the reader's now, and no longer a look.
                 if self
