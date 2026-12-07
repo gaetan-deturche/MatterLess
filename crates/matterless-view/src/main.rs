@@ -8763,7 +8763,7 @@ impl App {
                     }
                     // Both need the server before there is anything to open,
                     // so the window hears back rather than guessing an id.
-                    (Asking::Jump, Reach::Join) => {
+                    (Asking::Jump | Asking::Join(_), Reach::Join) => {
                         if let Some(link) = self.link.as_ref() {
                             link.send(matterless_view::live::Ask::Join {
                                 channel_id: reached.id,
@@ -8781,6 +8781,7 @@ impl App {
                     // conversation with one other person is a direct message.
                     (Asking::Start, Reach::Direct) => self.talk_to(vec![reached.id]),
                     (Asking::Start, _) => eprintln!("that is not somebody to talk to"),
+                    (Asking::Join(_), _) => eprintln!("that is not a channel to join"),
                 }
                 return;
             }
@@ -8789,7 +8790,10 @@ impl App {
             if let Some(query) = self.switcher.to_ask()
                 && let Some(link) = self.link.as_ref()
             {
-                link.send(matterless_view::live::Ask::Discover { query });
+                link.send(matterless_view::live::Ask::Discover {
+                    query,
+                    team: self.switcher.joining().map(str::to_string),
+                });
             }
             self.input = input;
             return;
@@ -10461,6 +10465,7 @@ impl App {
             || name.starts_with("header/link/")
             || name.starts_with("topicpop/link/")
             || name == matterless_view::sidebar::NEW
+            || name.starts_with(matterless_view::sidebar::JOIN)
             || PANELS
                 .iter()
                 .any(|panel| name.starts_with(&format!("{panel}/")))
@@ -11567,6 +11572,15 @@ impl ApplicationHandler<Update> for App {
                 }
                 // The one button in the list, before the rows: a press on it
                 // is not a press on the heading behind it.
+                if let Some(team) = matterless_view::sidebar::join_clicked(&self.input) {
+                    let mut input = std::mem::take(&mut self.input);
+                    self.switcher.show(&mut self.fonts, &mut input);
+                    self.switcher
+                        .instead(matterless_view::switcher::Asking::Join(team));
+                    self.input = input;
+                    self.redraw();
+                    return;
+                }
                 if self.input.clicked_on(matterless_view::sidebar::NEW) {
                     let mut input = std::mem::take(&mut self.input);
                     self.switcher.show(&mut self.fonts, &mut input);

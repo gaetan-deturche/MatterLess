@@ -304,17 +304,20 @@ impl Sidebar {
             within.height + self.scroll,
         );
         let mut placed = matterless_ui::solve::solve(&column, scrolled);
-        // The one button in the list, on the heading the conversations with
-        // people sit under.
+        // The buttons in the list: a new conversation on the heading the
+        // conversations with people sit under, and joining a channel on each
+        // team's name.
         for (index, entry) in self.entries.iter().enumerate() {
-            if !matches!(entry, Entry::Heading { directs: true, .. }) {
-                continue;
-            }
+            let button = match entry {
+                Entry::Heading { directs: true, .. } => NEW.to_string(),
+                Entry::Team { id, .. } => format!("{JOIN}{id}"),
+                _ => continue,
+            };
             let name = Self::name_of(entry, index);
             if let Some(row) = placed.iter().find(|item| item.name == name) {
                 let at = plus_rect(row.rect, within);
                 placed.push(Placed {
-                    name: NEW.to_string(),
+                    name: button,
                     rect: at,
                     depth: 3,
                 });
@@ -865,6 +868,22 @@ impl Sidebar {
                         if lit { palette.ink } else { palette.faint },
                         palette.faint,
                     );
+                    // Joining one of its channels, at the end of its name as
+                    // the official client has it.
+                    let at = plus_rect(row.rect, within);
+                    let lit = input.hovered() == Some(format!("{JOIN}{id}").as_str());
+                    let glyphs = painter.run(
+                        fonts,
+                        matterless_layout::marks::NEW,
+                        at.x + 3.0,
+                        at.y + 1.0,
+                        Run::mark(12.0),
+                    );
+                    scene.glyphs(
+                        glyphs,
+                        if lit { palette.ink } else { palette.soft },
+                        palette.faint,
+                    );
                 }
                 Entry::Heading {
                     label,
@@ -1317,6 +1336,15 @@ fn draw_pill(
 
 /// What the button for a new conversation answers to.
 pub const NEW: &str = "sidebar/new";
+
+/// What the button for joining one of a team's channels answers to, before
+/// the team's id.
+pub const JOIN: &str = "sidebar/join/";
+
+/// The team whose join button was pressed.
+pub fn join_clicked(input: &Input) -> Option<String> {
+    Some(input.clicked()?.strip_prefix(JOIN)?.to_string())
+}
 
 /// Where it sits: the right end of the direct messages heading, clear of the
 /// scrollbar that floats over the rows.
@@ -1925,6 +1953,42 @@ mod tests {
             Some(THREADS)
         );
         assert_eq!(sidebar.selected.as_deref(), Some(THREADS));
+    }
+
+    /// Each team's name offers joining one of its channels, and a press on it
+    /// says which team.
+    #[test]
+    fn a_team_offers_its_channels_to_join() {
+        let sidebar = Sidebar::new(vec![
+            Entry::Team {
+                id: "t1".into(),
+                label: "Curiosity".into(),
+                folded: false,
+            },
+            Entry::Heading {
+                label: "Channels".into(),
+                directs: false,
+                fold: None,
+            },
+        ]);
+        let within = Rect::new(0.0, 0.0, 240.0, 400.0);
+        let placed = sidebar.boxes(within);
+        let join = placed
+            .iter()
+            .find(|one| one.name == format!("{JOIN}t1"))
+            .expect("a join button on the team");
+        let team = placed
+            .iter()
+            .find(|one| one.name == "sidebar/team/t1")
+            .expect("the team row");
+        assert!(join.rect.y >= team.rect.y && join.rect.bottom() <= team.rect.bottom());
+        let mut input = Input::default();
+        let (x, y) = (join.rect.x + 2.0, join.rect.y + 2.0);
+        input.apply(matterless_ui::input::Event::PointerMoved { x, y }, &placed);
+        input.apply(matterless_ui::input::Event::PointerPressed, &placed);
+        input.apply(matterless_ui::input::Event::PointerReleased, &placed);
+        assert_eq!(join_clicked(&input).as_deref(), Some("t1"));
+        assert_eq!(sidebar.team_clicked(&input, &placed, within), None);
     }
 
     /// Starting a conversation is offered beside the conversations, on the one

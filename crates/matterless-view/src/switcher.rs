@@ -79,6 +79,9 @@ pub enum Asking {
     /// picking between two features -- they are picking who to talk to, and
     /// the number decides which kind of conversation that is.
     Start,
+    /// Which of this team's channels to join: the public ones the reader is
+    /// not in, all of them before anything is typed.
+    Join(String),
 }
 
 /// Mattermost holds a group conversation to eight people including the reader,
@@ -97,6 +100,7 @@ impl Asking {
             Asking::Forward(_) => "Forward to…",
             Asking::Add(_) => "Add who…",
             Asking::Start => "Pick who to talk to, then Go…",
+            Asking::Join(_) => "Join a channel…",
         }
     }
 
@@ -105,7 +109,7 @@ impl Asking {
     /// It is not, when the question is who to add or who to talk to: a channel
     /// is not somebody.
     fn wants_channels(&self) -> bool {
-        !matches!(self, Asking::Add(_) | Asking::Start)
+        !matches!(self, Asking::Add(_) | Asking::Start | Asking::Join(_))
     }
 
     /// Whether the answer is more than one name.
@@ -194,8 +198,9 @@ pub struct Switcher {
     /// the rows under a reader who is mid-keystroke.
     offered: Vec<Match>,
     /// The query `offered` belongs to, so a late answer for an older query is
-    /// dropped rather than shown against a newer one.
-    asked: String,
+    /// dropped rather than shown against a newer one. `None` until one is
+    /// asked, so an empty query can be a question too.
+    asked: Option<String>,
     /// Which row return would take.
     chosen: usize,
 }
@@ -217,7 +222,7 @@ impl Switcher {
             found: Vec::new(),
             picked: Vec::new(),
             offered: Vec::new(),
-            asked: String::new(),
+            asked: None,
             chosen: 0,
         }
     }
@@ -231,7 +236,7 @@ impl Switcher {
         self.asking = Asking::Jump;
         self.query.placeholder = Asking::Jump.placeholder().to_string();
         self.offered.clear();
-        self.asked.clear();
+        self.asked = None;
         self.query.clear(fonts);
         self.chosen = 0;
         self.found.clear();
@@ -498,7 +503,7 @@ impl Switcher {
                 }
                 self.prompt();
                 self.query.clear(fonts);
-                self.asked.clear();
+                self.asked = None;
                 self.offered.clear();
                 self.chosen = 0;
                 None
@@ -514,11 +519,23 @@ impl Switcher {
     /// one or two letters match half a team, and the reader is still typing.
     pub fn to_ask(&mut self) -> Option<String> {
         let query = self.query.text().trim().to_string();
-        if query.len() < LEAST || query == self.asked {
+        // Joining lists what there is before anything is typed: browsing is
+        // the point, and a channel's name may not be known.
+        let short = query.len() < LEAST && self.joining().is_none();
+        if short || self.asked.as_ref() == Some(&query) {
             return None;
         }
-        self.asked = query.clone();
+        self.asked = Some(query.clone());
         Some(query)
+    }
+
+    /// The team whose channels are being offered to join, when that is the
+    /// question.
+    pub fn joining(&self) -> Option<&str> {
+        match &self.asking {
+            Asking::Join(team) => Some(team),
+            _ => None,
+        }
     }
 
     /// Takes what the server suggested, if it is still the question being
@@ -533,7 +550,7 @@ impl Switcher {
     }
 
     pub fn offer(&mut self, query: &str, offered: Vec<Match>) {
-        if query == self.asked {
+        if self.asked.as_deref() == Some(query) {
             self.offered = offered;
         }
     }
@@ -1054,7 +1071,7 @@ mod tests {
     fn a_late_answer_to_an_older_question_is_dropped() {
         use super::*;
         let mut switcher = Switcher::new();
-        switcher.asked = "curio".into();
+        switcher.asked = Some("curio".into());
         let stale = vec![Match {
             id: "x".into(),
             label: "something".into(),
@@ -1080,6 +1097,42 @@ mod tests {
         assert_eq!(switcher.to_ask().as_deref(), Some("cur"));
         // And not twice for the same question.
         assert_eq!(switcher.to_ask(), None);
+    }
+
+    /// Joining asks before anything is typed, lists only what the server
+    /// offers -- never what the reader is already in -- and says which team.
+    #[test]
+    fn joining_lists_a_teams_channels_before_anything_is_typed() {
+        use super::*;
+        let mut fonts = Fonts::new();
+        let mut input = Input::default();
+        let mut switcher = Switcher::new();
+        switcher.show(&mut fonts, &mut input);
+        switcher.instead(Asking::Join("t1".into()));
+        assert_eq!(switcher.joining(), Some("t1"));
+        assert_eq!(switcher.to_ask().as_deref(), Some(""));
+        assert_eq!(switcher.to_ask(), None, "once");
+        let open = Match {
+            id: "open".into(),
+            label: "Town Square".into(),
+            direct: false,
+            reach: Reach::Join,
+            face: None,
+        };
+        switcher.offer("", vec![open.clone()]);
+        let held = vec![Entry::Channel {
+            id: "mine".into(),
+            label: "Mine".into(),
+            unread: 0,
+            mentions: 0,
+            muted: false,
+            direct: false,
+            private: false,
+            counterpart: None,
+            counterpart_avatar_at: 0,
+        }];
+        switcher.narrow(&held);
+        assert_eq!(switcher.found, vec![open]);
     }
 
     /// One list answers three questions, and it has to say which one it is on

@@ -346,8 +346,9 @@ pub enum Ask {
     ///
     /// Public channels the reader is not in, and people they may never have
     /// written to. Asked of the server because neither is in the local store
-    /// by definition.
-    Discover { query: String },
+    /// by definition. With a team, only that team's channels: what joining
+    /// one of them offers.
+    Discover { query: String, team: Option<String> },
     /// Keep hearing about a thread, or stop.
     Follow { root_id: String, following: bool },
     /// Put somebody else in a channel.
@@ -1264,8 +1265,9 @@ async fn run(
                             path,
                         }),
                     },
-                    Ask::Discover { query } => {
-                        let found = discover(&rest, engine.store(), &me_id, &query).await;
+                    Ask::Discover { query, team } => {
+                        let found =
+                            discover(&rest, engine.store(), &me_id, &query, team.as_deref()).await;
                         println!("{} other ways to read \"{query}\"", found.len());
                         wake.wake(Update::Discovered { query, found });
                     }
@@ -4765,11 +4767,15 @@ async fn discover(
     store: &Store,
     me_id: &str,
     query: &str,
+    only: Option<&str>,
 ) -> Vec<crate::switcher::Match> {
     let wanted = query.to_lowercase();
     let mut found = Vec::new();
 
     for team in store.teams().unwrap_or_default() {
+        if only.is_some_and(|only| only != team.id) {
+            continue;
+        }
         let channels = rest
             .public_channels(&team.id, 0, 200)
             .await
@@ -4786,7 +4792,11 @@ async fn discover(
             }
             found.push(crate::switcher::Match {
                 id: channel.id,
-                label: format!("{} -- join", channel.display_name),
+                // Joining is what the whole list is about when a team asked.
+                label: match only {
+                    Some(_) => channel.display_name,
+                    None => format!("{} -- join", channel.display_name),
+                },
                 direct: false,
                 reach: crate::switcher::Reach::Join,
                 // A channel has no single face, whoever is in it.
@@ -4796,6 +4806,10 @@ async fn discover(
                 break;
             }
         }
+    }
+    // A channel to join is not a person.
+    if only.is_some() {
+        return found;
     }
 
     // People, by whatever the server suggests for the letters typed. Encoded,
