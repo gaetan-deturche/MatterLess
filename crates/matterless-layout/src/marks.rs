@@ -113,6 +113,12 @@ pub const FORWARD: &str = "\u{e229}";
 pub const SEARCH: &str = "\u{e151}";
 /// The order a list is in.  `arrow-up-down`
 pub const SORT: &str = "\u{e37d}";
+/// A video's sound, on.  `volume-2`
+pub const VOLUME: &str = "\u{e1ab}";
+/// A video's sound, quiet.  `volume-1`
+pub const VOLUME_LOW: &str = "\u{e1aa}";
+/// A video's sound, off.  `volume-x`
+pub const VOLUME_OFF: &str = "\u{e1ac}";
 /// The choice already made.  `check`
 pub const CHECK: &str = "\u{e06c}";
 /// Statuses, as the official client draws them: here  `check-circle`,

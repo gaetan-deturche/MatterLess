@@ -253,6 +253,50 @@ pub enum Did {
     Scrub(f64),
     /// Shut it and go to the message it came with.
     Go(String),
+    /// Play the sound this loud from now on.
+    Loudness(Loudness),
+}
+
+/// How loud a video plays: the same for the next one, and kept for the next
+/// run by whoever owns the viewer.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Loudness {
+    /// From nothing to as recorded.
+    pub volume: f32,
+    pub muted: bool,
+}
+
+impl Default for Loudness {
+    fn default() -> Self {
+        Self {
+            volume: 1.0,
+            muted: false,
+        }
+    }
+}
+
+impl Loudness {
+    /// Where it is kept.
+    pub const SETTING: &str = "video/loudness";
+
+    pub fn stored(&self) -> String {
+        format!("{:.3} {}", self.volume, self.muted)
+    }
+
+    /// What `stored` wrote, or as recorded when there is nothing readable.
+    pub fn read(saved: Option<&str>) -> Self {
+        let mut words = saved.unwrap_or_default().split_whitespace();
+        match (
+            words.next().and_then(|volume| volume.parse::<f32>().ok()),
+            words.next().and_then(|muted| muted.parse::<bool>().ok()),
+        ) {
+            (Some(volume), Some(muted)) => Self {
+                volume: volume.clamp(0.0, 1.0),
+                muted,
+            },
+            _ => Self::default(),
+        }
+    }
 }
 
 /// How much decoded picture is kept in memory. A window-sized picture is a few
@@ -375,6 +419,8 @@ pub struct Viewer {
     wheeled: f32,
     /// The message it was opened from, when it was opened from one.
     said: Option<Said>,
+    /// How loud videos play.
+    pub loudness: Loudness,
 }
 
 impl Viewer {
@@ -713,17 +759,65 @@ impl Viewer {
         Some(Rect::new(play.right() + STEP_GAP, play.y, BUTTON, BUTTON))
     }
 
+    /// Whether the one showing has a sound: a video does, a GIF does not.
+    fn sounds(&self) -> bool {
+        self.plays() && self.current().is_some_and(|one| one.video)
+    }
+
+    /// The slider for how loud, last along the bar before its buttons.
+    fn level_rect(&self, window: Rect) -> Option<Rect> {
+        if !self.sounds() {
+            return None;
+        }
+        let bar = self.bar_rect(window);
+        let end = self
+            .button_rects(window)
+            .iter()
+            .map(|(_, rect)| rect.x - GAP)
+            .fold(bar.right() - PADDING, f32::min);
+        Some(Rect::new(
+            end - LEVEL,
+            bar.y + (bar.height - 18.0) / 2.0,
+            LEVEL,
+            18.0,
+        ))
+    }
+
+    /// The button that silences it, before the slider.
+    fn mute_rect(&self, window: Rect) -> Option<Rect> {
+        let level = self.level_rect(window)?;
+        let bar = self.bar_rect(window);
+        Some(Rect::new(
+            level.x - 4.0 - BUTTON,
+            bar.y + (bar.height - BUTTON) / 2.0,
+            BUTTON,
+            BUTTON,
+        ))
+    }
+
+    /// Silenced, or not. Sound back with the slider at nothing would be no
+    /// sound, so it comes back at half.
+    fn hush(&mut self) -> Did {
+        self.loudness.muted = !self.loudness.muted;
+        if !self.loudness.muted && self.loudness.volume < 0.05 {
+            self.loudness.volume = 0.5;
+        }
+        Did::Loudness(self.loudness)
+    }
+
     /// The track a video's position runs along, from the play button to the
     /// time, and tall enough to hit.
     fn track_rect(&self, window: Rect) -> Option<Rect> {
         let play = self.on_rect(window)?;
         let bar = self.bar_rect(window);
-        let end = self
-            .button_rects(window)
-            .iter()
-            .map(|(_, rect)| rect.x)
-            .fold(bar.right() - PADDING, f32::min)
-            - TIME
+        let end = match self.mute_rect(window) {
+            Some(mute) => mute.x - GAP,
+            None => self
+                .button_rects(window)
+                .iter()
+                .map(|(_, rect)| rect.x)
+                .fold(bar.right() - PADDING, f32::min),
+        } - TIME
             - GAP;
         let x = play.right() + GAP * 2.0;
         Some(Rect::new(
@@ -884,6 +978,10 @@ impl Viewer {
             placed.push(named.at("frame-on", on, 31));
             placed.push(named.at("seek", track, 31));
         }
+        if let (Some(mute), Some(level)) = (self.mute_rect(window), self.level_rect(window)) {
+            placed.push(named.at("mute", mute, 31));
+            placed.push(named.at("level", level, 31));
+        }
         if let Some(said) = self.said_rect(window) {
             placed.push(named.at("said", said, 31));
         }
@@ -923,6 +1021,24 @@ impl Viewer {
         }
         if video && input.struck(Key::Char('.')) {
             return Some(Did::Step(1));
+        }
+        if self.sounds() && input.struck(Key::Char('m')) {
+            return Some(self.hush());
+        }
+        // Held on the slider: as loud as where the pointer is along it.
+        let levelling = named().of("level");
+        if input.pressed() == Some(levelling.as_str())
+            && let (Some(level), Some((x, _))) = (self.level_rect(window), input.pointer_at())
+        {
+            let now = Loudness {
+                volume: ((x - level.x) / level.width).clamp(0.0, 1.0),
+                muted: false,
+            };
+            if now == self.loudness {
+                return None;
+            }
+            self.loudness = now;
+            return Some(Did::Loudness(now));
         }
         // Held on the track: wherever the pointer is along it, as it moves.
         let seeking = named().of("seek");
@@ -1043,6 +1159,7 @@ impl Viewer {
                 .and_then(|one| one.youtube.as_ref())
                 .map(|video| Did::Browse(video.url.clone())),
             Some("play") => Some(Did::Toggle),
+            Some("mute") if self.sounds() => Some(self.hush()),
             Some("frame-back") => Some(Did::Step(-1)),
             Some("frame-on") => Some(Did::Step(1)),
             // A video plays or pauses under a click, as every player does. A
@@ -1331,6 +1448,36 @@ impl Viewer {
                 Run::label(f32::MAX),
             );
             scene.glyphs(glyphs, palette.soft, palette.faint);
+            // How loud: a speaker that silences it, and a slider.
+            if let (Some(mute), Some(level)) = (self.mute_rect(window), self.level_rect(window)) {
+                let Loudness { volume, muted } = self.loudness;
+                scene.rounded(mute.x, mute.y, mute.width, mute.height, palette.raised, 6.0);
+                let mark = match (muted || volume <= 0.0, volume < 0.5) {
+                    (true, _) => matterless_layout::marks::VOLUME_OFF,
+                    (false, true) => matterless_layout::marks::VOLUME_LOW,
+                    (false, false) => matterless_layout::marks::VOLUME,
+                };
+                let glyphs = painter.run(
+                    fonts,
+                    mark,
+                    mute.x + (mute.width - 15.0) / 2.0,
+                    mute.y + (mute.height - MARK_LINE) / 2.0,
+                    Run::mark(16.0),
+                );
+                scene.glyphs(glyphs, palette.ink, palette.faint);
+                let groove = level.y + level.height / 2.0 - 2.0;
+                scene.rounded(level.x, groove, level.width, 4.0, palette.raised, 2.0);
+                let reached = level.width * if muted { 0.0 } else { volume };
+                scene.rounded(level.x, groove, reached.max(4.0), 4.0, lit, 2.0);
+                scene.rounded(
+                    level.x + reached - 6.0,
+                    level.y + level.height / 2.0 - 6.0,
+                    12.0,
+                    12.0,
+                    [palette.ink[0], palette.ink[1], palette.ink[2], 255],
+                    6.0,
+                );
+            }
         }
 
         // What it is called, and which of them this is. A video's bar is its
@@ -1442,6 +1589,9 @@ const WHEELED: f32 = 40.0;
 
 /// How wide the time under a video is kept: "1:02:03 / 1:02:03".
 const TIME: f32 = 116.0;
+
+/// How long the slider for a video's loudness is.
+const LEVEL: f32 = 72.0;
 
 /// Seconds as a player writes them: `m:ss`, or `h:mm:ss` past an hour.
 fn clock(seconds: f64) -> String {

@@ -4625,6 +4625,8 @@ impl App {
         };
         match matterless_media::Player::open(path, &view.gpu.device) {
             Ok(player) => {
+                player.set_volume(self.viewer.loudness.volume);
+                player.set_muted(self.viewer.loudness.muted);
                 player.play();
                 self.film = Some((file_id.to_string(), player));
             }
@@ -4687,6 +4689,9 @@ impl App {
                 "frame-on" => Some("Next frame  ( . )".to_string()),
                 "play" if playing => Some("Pause  (Space)".to_string()),
                 "play" => Some("Play  (Space)".to_string()),
+                "mute" if self.viewer.loudness.muted => Some("Unmute  (M)".to_string()),
+                "mute" => Some("Mute  (M)".to_string()),
+                "level" => Some("Volume".to_string()),
                 _ => None,
             };
         }
@@ -8306,6 +8311,17 @@ impl App {
                     }
                     self.redraw();
                 }
+                Some(matterless_view::viewer::Did::Loudness(loudness)) => {
+                    if let Some((_, player)) = self.playing_film() {
+                        player.set_volume(loudness.volume);
+                        player.set_muted(loudness.muted);
+                    }
+                    self.keep_setting(
+                        matterless_view::viewer::Loudness::SETTING,
+                        &loudness.stored(),
+                    );
+                    self.redraw();
+                }
                 Some(matterless_view::viewer::Did::Step(by)) => {
                     if let Some((_, player)) = self.playing_film() {
                         player.step(by);
@@ -11136,6 +11152,17 @@ impl ApplicationHandler<Update> for App {
                 .as_deref(),
         );
         self.settings.kept = kept;
+        self.viewer.loudness = matterless_view::viewer::Loudness::read(
+            self.store
+                .as_ref()
+                .and_then(|store| {
+                    store
+                        .setting(matterless_view::viewer::Loudness::SETTING)
+                        .ok()
+                        .flatten()
+                })
+                .as_deref(),
+        );
         if let Some(held) = matterless_view::filecache::looked() {
             held.set_budget(kept.bytes());
         }

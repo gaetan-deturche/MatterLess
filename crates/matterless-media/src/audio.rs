@@ -35,7 +35,12 @@ pub(crate) fn open(sound: Arc<Mutex<Sound>>) -> Option<cpal::Stream> {
                     data.fill(0.0);
                     return;
                 }
-                let loud = if held.muted { 0.0 } else { 1.0 };
+                // Squared: the ear hears loudness logarithmically, and a
+                // straight gain put all of the change in the top of the slider.
+                let loud = match held.muted {
+                    true => 0.0,
+                    false => held.volume * held.volume,
+                };
                 for chunk in data.chunks_mut(channels.max(1)) {
                     let left = held.samples.pop_front().unwrap_or(0.0) * loud;
                     let right = held.samples.pop_front().unwrap_or(0.0) * loud;

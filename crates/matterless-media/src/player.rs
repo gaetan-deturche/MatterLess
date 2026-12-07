@@ -71,6 +71,8 @@ pub(crate) struct Sound {
     pub playing: bool,
     /// Played in silence: consumed at the same pace, so unmuting is in step.
     pub muted: bool,
+    /// How loud, from nothing to as recorded.
+    pub volume: f32,
     pub rate: u32,
 }
 
@@ -160,6 +162,7 @@ impl Player {
             samples: VecDeque::new(),
             playing: false,
             muted: false,
+            volume: 1.0,
             rate: 0,
         }));
         let output = crate::audio::open(sound.clone());
@@ -306,6 +309,13 @@ impl Player {
     pub fn set_muted(&self, muted: bool) {
         if let Ok(mut sound) = self.shared.sound.lock() {
             sound.muted = muted;
+        }
+    }
+
+    /// How loud, from nothing to as recorded.
+    pub fn set_volume(&self, volume: f32) {
+        if let Ok(mut sound) = self.shared.sound.lock() {
+            sound.volume = volume.clamp(0.0, 1.0);
         }
     }
 
