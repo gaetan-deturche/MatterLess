@@ -1972,11 +1972,16 @@ pub fn lay_out_opened(fonts: &mut Fonts, row: &Row, theme: &Theme, opened: bool)
     // between them, so the bar drawn beside the run reads as a single card.
     for preview in post.map(|post| post.previews.as_slice()).unwrap_or(&[]) {
         let x = theme.quote_bar + theme.indent / 2.0;
-        // `max-width: 520px` on the card, less the padding inside it: a
+        // A page's card is `max-width: 520px`, less the padding inside it: a
         // preview that ran the full width of the column read as part of the
-        // message rather than as something attached to it.
-        let wrap = (theme.text_width() - x)
-            .min(theme.preview_width - theme.card_padding * 2.0)
+        // message rather than as something attached to it. A quoted message
+        // is a message, often long, and gets the width messages get.
+        let most = match preview {
+            matterless_render::Preview::Permalink { .. } => f32::INFINITY,
+            _ => theme.preview_width,
+        };
+        let wrap = (theme.text_width() - x - theme.card_padding)
+            .min(most - theme.card_padding * 2.0)
             .max(40.0);
         let mut push = |text: &str, bold: bool, faint: bool, cap: usize, fonts: &mut Fonts| {
             if text.is_empty() {
@@ -2913,6 +2918,42 @@ mod tests {
         assert!(body.lines > theme.preview_lines, "not cut to a summary");
         assert!(!body.spans[0].faint, "the words read as words");
         assert!(!body.spans[0].text.ends_with('…'));
+    }
+
+    /// A quoted message takes the width a message gets, not a link card's
+    /// 520: a long one in a wide window was a tall narrow column.
+    #[test]
+    fn a_quoted_message_uses_the_width_of_the_column() {
+        let mut fonts = Fonts::new();
+        let theme = Theme {
+            width: 1600.0,
+            ..Theme::default()
+        };
+        let mut carded = post(vec![text("look")]);
+        carded.previews = vec![matterless_render::Preview::Permalink {
+            post_id: "q1".into(),
+            channel_id: "c1".into(),
+            channel_label: "Dev".into(),
+            author_name: "ada".into(),
+            author_id: "u1".into(),
+            author_avatar_at: 0,
+            create_at: 0,
+            nodes: matterless_render::markdown::parse(&"word ".repeat(400)),
+            files: Vec::new(),
+        }];
+        let laid = lay_out(&mut fonts, &Row::Post { post: carded }, &theme);
+        let body = laid
+            .blocks
+            .iter()
+            .rfind(|block| block.kind == Kind::Preview)
+            .expect("a body");
+        assert!(
+            body.x + body.wrap > theme.preview_width * 2.0,
+            "wrapped at {} in a column {} wide",
+            body.wrap,
+            theme.text_width()
+        );
+        assert!(body.x + body.wrap <= theme.text_width() - theme.card_padding);
     }
 
     /// What the quoted message had attached comes with it: a picture in a

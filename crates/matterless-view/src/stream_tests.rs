@@ -1196,6 +1196,28 @@ fn a_quoted_card_goes_to_the_message() {
     );
 }
 
+/// In a wide column a quoted message's card spans it, as the message does,
+/// while a page's card keeps to its 520.
+#[test]
+fn a_quoted_card_is_as_wide_as_the_column() {
+    let mut fonts = Fonts::new();
+    let mut stream = carded(&mut fonts);
+    let within = Rect::new(260.0, 44.0, 1600.0, 600.0);
+    stream.lay_out(&mut fonts, within.width);
+    let placed = stream.boxes(within, None);
+    let width = |name: &str| {
+        placed
+            .iter()
+            .find(|item| item.name == name)
+            .unwrap_or_else(|| panic!("{name} is placed"))
+            .rect
+            .width
+    };
+    assert_eq!(width("stream/row/0/preview/0"), 520.0, "the page's card");
+    let quoted = width("stream/row/0/preview/1");
+    assert!(quoted > 1000.0, "the quoted card is {quoted} wide");
+}
+
 /// Following one means seeing what it was said among, so the message lands
 /// with the conversation above it still on screen.
 #[test]

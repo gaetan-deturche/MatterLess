@@ -1504,9 +1504,10 @@ impl Stream {
             return Vec::new();
         };
         let x = left + self.theme.gutter;
-        let width = self.theme.text_width().min(self.theme.preview_width);
+        let card = self.theme.text_width().min(self.theme.preview_width);
         let mut runs = Vec::new();
-        let mut run: Option<(f32, f32)> = None;
+        // Top, bottom, and how far right its lines reach.
+        let mut run: Option<(f32, f32, f32)> = None;
         for block in laid
             .blocks
             .iter()
@@ -1517,16 +1518,28 @@ impl Stream {
             match (block, run) {
                 // A line that carries on where the last one stopped is the
                 // same card; anything else starts a new one.
-                (Some(block), Some((start, end))) if (block.y - end).abs() < 0.5 => {
-                    run = Some((start, block.y + block.height));
+                (Some(block), Some((start, end, reach))) if (block.y - end).abs() < 0.5 => {
+                    run = Some((
+                        start,
+                        block.y + block.height,
+                        reach.max(block.x + block.wrap),
+                    ));
                 }
                 (block, finished) => {
-                    if let Some((start, end)) = finished {
+                    if let Some((start, end, reach)) = finished {
+                        // A quoted message wraps wider than a link's card,
+                        // and its ground goes with it.
+                        let width = if reach > card {
+                            self.theme.text_width()
+                        } else {
+                            card
+                        };
                         // Padded `8px 10px`, so the ground reaches past the
                         // words rather than hugging them.
                         runs.push(Rect::new(x, top + start - 8.0, width, end - start + 16.0));
                     }
-                    run = block.map(|block| (block.y, block.y + block.height));
+                    run =
+                        block.map(|block| (block.y, block.y + block.height, block.x + block.wrap));
                 }
             }
         }
