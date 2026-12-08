@@ -97,6 +97,44 @@ fn the_reader_is_left_out_of_a_group_conversations_name() {
     assert_eq!(label(&public, "me_id", &names), "ada, bob, me");
 }
 
+/// The server cuts a group's name at 64 characters, between names or inside
+/// one, and the label says so: a group of eight otherwise reads as four.
+#[test]
+fn a_group_name_the_server_cut_ends_in_an_ellipsis() {
+    let mut names = HashMap::new();
+    names.insert("me_id".to_string(), "gaetan.deturche".to_string());
+    let between = channel(
+        "c1",
+        "G",
+        "g1",
+        "adrien.david, benoit.dumesnil, benoit.jacquier, coline.labinsky,",
+    );
+    assert_eq!(
+        label(&between, "me_id", &names),
+        "adrien.david, benoit.dumesnil, benoit.jacquier, coline.labinsky, \u{2026}"
+    );
+    let inside = channel(
+        "c2",
+        "G",
+        "g2",
+        "alexandre.boulet, florine.fouquart, gaetan.deturche, jerome.char",
+    );
+    assert_eq!(
+        label(&inside, "me_id", &names),
+        "alexandre.boulet, florine.fouquart, jerome.char\u{2026}"
+    );
+    let whole = channel(
+        "c3",
+        "G",
+        "g3",
+        "benoit.jacquier, gaetan.deturche, malik.kriouche",
+    );
+    assert_eq!(
+        label(&whole, "me_id", &names),
+        "benoit.jacquier, malik.kriouche"
+    );
+}
+
 #[test]
 fn an_unresolved_counterpart_falls_back_to_the_id_not_the_slug() {
     let dm = channel("c1", "D", "me__them", "");

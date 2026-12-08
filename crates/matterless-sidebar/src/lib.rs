@@ -73,10 +73,12 @@ pub fn label(channel: &Channel, me_id: &str, names: &HashMap<String, String>) ->
         // you are talking to is noise in every row of the sidebar. Dropped
         // when the caller has resolved who the reader is; left alone when it
         // has not, rather than guessing at a comma-separated list.
-        if channel.channel_type == "G"
-            && let Some(mine) = names.get(me_id)
-        {
-            return without(&channel.display_name, mine);
+        if channel.channel_type == "G" {
+            let named = marked_if_cut(&channel.display_name);
+            return match names.get(me_id) {
+                Some(mine) => without(&named, mine),
+                None => named,
+            };
         }
         return channel.display_name.clone();
     }
@@ -94,6 +96,23 @@ pub fn label(channel: &Channel, me_id: &str, names: &HashMap<String, String>) ->
     }
     // Group DMs fall back to their generated name until participants are named.
     channel.name.clone()
+}
+
+/// How long the server lets a group's display name be. It cuts the list of
+/// members there, mid-name or not.
+const GROUP_NAME_MOST: usize = 64;
+
+/// A group's name, with an ellipsis where the server cut it: otherwise a group
+/// of eight reads as a group of the four that fit.
+fn marked_if_cut(names: &str) -> String {
+    if names.chars().count() < GROUP_NAME_MOST {
+        return names.to_string();
+    }
+    let kept = names.trim_end();
+    match kept.strip_suffix(',') {
+        Some(whole) => format!("{whole}, \u{2026}"),
+        None => format!("{kept}\u{2026}"),
+    }
 }
 
 /// One name taken out of a comma-separated list of them.
