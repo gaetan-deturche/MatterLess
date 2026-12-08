@@ -8807,16 +8807,7 @@ impl App {
                 }
                 return;
             }
-            // Whatever the letters could still mean, asked once per query
-            // rather than once per keystroke.
-            if let Some(query) = self.switcher.to_ask()
-                && let Some(link) = self.link.as_ref()
-            {
-                link.send(matterless_view::live::Ask::Discover {
-                    query,
-                    team: self.switcher.joining().map(str::to_string),
-                });
-            }
+            self.discover();
             self.input = input;
             return;
         }
@@ -9233,6 +9224,37 @@ impl App {
             }
             Err(why) => eprintln!("{channel}: {why}"),
         }
+    }
+
+    /// Asks the server what the switcher's letters could still mean, once per
+    /// query rather than once per keystroke.
+    fn discover(&mut self) {
+        if let Some(query) = self.switcher.to_ask()
+            && let Some(link) = self.link.as_ref()
+        {
+            link.send(matterless_view::live::Ask::Discover {
+                query,
+                team: self.switcher.joining().map(str::to_string),
+            });
+        }
+    }
+
+    /// Opens the list of a team's channels to join, when its button was
+    /// clicked. Says whether it was.
+    fn join_clicked(&mut self) -> bool {
+        let Some(team) = matterless_view::sidebar::join_clicked(&self.input) else {
+            return false;
+        };
+        let mut input = std::mem::take(&mut self.input);
+        self.switcher.show(&mut self.fonts, &mut input);
+        self.switcher
+            .instead(matterless_view::switcher::Asking::Join(team));
+        self.input = input;
+        // Now: nothing else asks before the next key or press, and a pointer
+        // move is neither.
+        self.discover();
+        self.redraw();
+        true
     }
 
     /// The pointer, moved to where it now is.
@@ -11605,13 +11627,7 @@ impl ApplicationHandler<Update> for App {
                 }
                 // The one button in the list, before the rows: a press on it
                 // is not a press on the heading behind it.
-                if let Some(team) = matterless_view::sidebar::join_clicked(&self.input) {
-                    let mut input = std::mem::take(&mut self.input);
-                    self.switcher.show(&mut self.fonts, &mut input);
-                    self.switcher
-                        .instead(matterless_view::switcher::Asking::Join(team));
-                    self.input = input;
-                    self.redraw();
+                if self.join_clicked() {
                     return;
                 }
                 if self.input.clicked_on(matterless_view::sidebar::NEW) {
@@ -12389,6 +12405,95 @@ mod tests {
         );
         app.relayout();
         app
+    }
+
+    /// The "+" on a team's row lists the channels there are to join without
+    /// waiting for a key: the click is all the reader does, and a pointer move
+    /// afterwards does not reach the switcher.
+    #[test]
+    fn a_teams_plus_lists_its_channels_before_anything_is_typed() {
+        use super::UiEvent;
+        use matterless_view::live::{Ask, Update};
+        use matterless_view::switcher::{Match, Reach};
+        let store = matterless_store::Store::open_in_memory().expect("a store");
+        // Two, each with its own group: a channel in no group is listed under
+        // "Other", which belongs to no team.
+        for (team, channel) in [("t1", "c1"), ("t2", "c2")] {
+            let group: matterless_core::model::SidebarCategory =
+                serde_json::from_value(serde_json::json!({
+                    "id": format!("{team}-channels"), "team_id": team, "type": "channels",
+                    "display_name": "Channels", "channel_ids": [channel]
+                }))
+                .expect("a group");
+            store.upsert_sidebar(team, &[group]).expect("stored");
+            let team: matterless_core::model::Team = serde_json::from_value(serde_json::json!({
+                "id": team, "name": team, "display_name": team
+            }))
+            .expect("a team");
+            store
+                .upsert_teams(std::slice::from_ref(&team))
+                .expect("stored");
+            let channel: matterless_core::model::Channel =
+                serde_json::from_value(serde_json::json!({
+                    "id": channel, "team_id": team.id, "type": "O", "name": channel,
+                    "display_name": channel, "total_msg_count": 0, "total_msg_count_root": 0,
+                    "last_post_at": 0, "delete_at": 0
+                }))
+                .expect("a channel");
+            store.upsert_channels(&[channel]).expect("stored");
+        }
+        let mut app = App::over(
+            Some(std::sync::Arc::new(store)),
+            "me".to_string(),
+            Some("c1".to_string()),
+        );
+        app.relayout();
+        let (link, mut asked) = matterless_view::live::unconnected();
+        app.link = Some(link);
+
+        let find = |app: &App, name: &str| {
+            app.targets()
+                .into_iter()
+                .find(|placed| placed.name == name)
+                .map(|placed| placed.rect)
+        };
+        let row = find(&app, "sidebar/team/t1").expect("the team's row");
+        app.point_at(row.x + 4.0, row.y + row.height / 2.0);
+        let plus = find(&app, "sidebar/join/t1").expect("the team's +");
+        app.point_at(plus.x + plus.width / 2.0, plus.y + plus.height / 2.0);
+        for event in [UiEvent::PointerPressed, UiEvent::PointerReleased] {
+            let boxes = app.targets();
+            app.input.apply(event, &boxes);
+        }
+        assert!(app.join_clicked(), "the click was not on the +");
+        assert!(app.switcher.open);
+
+        match asked.try_recv() {
+            Ok(Ask::Discover { query, team }) => {
+                assert_eq!(query, "");
+                assert_eq!(team.as_deref(), Some("t1"));
+            }
+            other => panic!("the server was not asked for the team's channels: {other:?}"),
+        }
+
+        let rows = |app: &App| {
+            app.targets()
+                .iter()
+                .filter(|placed| placed.name.starts_with("switcher/row/"))
+                .count()
+        };
+        assert_eq!(rows(&app), 0, "nothing to list before the server answers");
+        app.apply(Update::Discovered {
+            query: String::new(),
+            found: vec![Match {
+                id: "open".into(),
+                label: "Open to all".into(),
+                direct: false,
+                reach: Reach::Join,
+                face: None,
+            }],
+        });
+        assert_eq!(rows(&app), 1, "the server's answer was not listed");
     }
 
     fn typed(app: &mut App, text: &str) {

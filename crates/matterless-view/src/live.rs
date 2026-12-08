@@ -848,6 +848,14 @@ pub fn start(store: Arc<Store>, server: String, token: String, wake: impl Wake) 
     Link { asks, poke }
 }
 
+/// A link to no server, whose asks come back out of the receiver: how a test
+/// sees what the window asked for.
+pub fn unconnected() -> (Link, tokio::sync::mpsc::UnboundedReceiver<Ask>) {
+    let (asks, inbox) = tokio::sync::mpsc::unbounded_channel();
+    let poke = Arc::new(tokio::sync::Notify::new());
+    (Link { asks, poke }, inbox)
+}
+
 async fn run(
     store: Arc<Store>,
     server: String,
