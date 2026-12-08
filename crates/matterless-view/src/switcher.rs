@@ -260,9 +260,22 @@ impl Switcher {
     /// happened, so the field says the list is there to add to.
     fn prompt(&mut self) {
         self.query.placeholder = match self.asking.wants_several() && !self.picked.is_empty() {
+            // A group holds eight at most, the reader included: offering to
+            // add a ninth would be a name the server turns away.
+            true if self.picked.len() >= OTHERS => {
+                "This group is full: eight people at most".to_string()
+            }
             true => "Add someone else, or Go\u{2026}".to_string(),
             false => self.asking.placeholder().to_string(),
         };
+    }
+
+    /// Starts a new group already holding these people, for the reader to add
+    /// to: how somebody joins a group, which the server never adds to.
+    pub fn picking(&mut self, people: Vec<Match>) {
+        self.instead(Asking::Start);
+        self.picked = people.into_iter().take(OTHERS).collect();
+        self.prompt();
     }
 
     pub fn hide(&mut self, input: &mut Input) {
@@ -1097,6 +1110,35 @@ mod tests {
         assert_eq!(switcher.to_ask().as_deref(), Some("cur"));
         // And not twice for the same question.
         assert_eq!(switcher.to_ask(), None);
+    }
+
+    /// A group of eight has no room left, and the field says so rather than
+    /// offering to add somebody the server would turn away.
+    #[test]
+    fn a_full_group_says_it_is_full() {
+        use super::*;
+        let mut fonts = Fonts::new();
+        let mut input = Input::default();
+        let person = |at: usize| Match {
+            id: format!("u{at}"),
+            label: format!("u{at}"),
+            direct: true,
+            reach: Reach::Direct,
+            face: None,
+        };
+        let mut switcher = Switcher::new();
+        switcher.show(&mut fonts, &mut input);
+        switcher.picking((1..=3).map(person).collect());
+        assert_eq!(switcher.picked().len(), 3);
+        assert_eq!(
+            switcher.query.placeholder,
+            "Add someone else, or Go\u{2026}"
+        );
+        switcher.picking((1..=OTHERS).map(person).collect());
+        assert_eq!(
+            switcher.query.placeholder,
+            "This group is full: eight people at most"
+        );
     }
 
     /// Joining asks before anything is typed, lists only what the server

@@ -587,6 +587,8 @@ struct App {
     clipboard: String,
     /// The socket thread, once it is up. Sends go through it.
     link: Option<matterless_view::live::Link>,
+    /// The group somebody is being added to, while its members are asked for.
+    adding_to: Option<String>,
     /// The pictures already on this disk, read on threads of their own. Every
     /// picture is asked of this first; a miss goes down the link from there.
     shelf: Option<matterless_view::live::Shelf>,
@@ -1053,6 +1055,7 @@ impl App {
             pressed_before: None,
             clipboard: String::new(),
             link: None,
+            adding_to: None,
             shelf: None,
             remembered: matterless_view::viewer::Remembered::default(),
             looked_moving: matterless_view::moving::Moving::default(),
@@ -2091,7 +2094,7 @@ impl App {
                     .as_ref()
                     .and_then(|store| store.users_by_ids(&user_ids).ok())
                     .unwrap_or_default();
-                let members = user_ids
+                let members: Vec<matterless_view::members::Member> = user_ids
                     .iter()
                     .filter_map(|id| people.get(id))
                     .map(|user| matterless_view::members::Member {
@@ -2103,6 +2106,10 @@ impl App {
                         avatar_at: user.last_picture_update,
                     })
                     .collect();
+                if self.adding_to.as_deref() == Some(channel_id.as_str()) {
+                    self.adding_to = None;
+                    self.start_group_from(&members);
+                }
                 self.members.fill(&channel_id, members);
                 self.want_faces();
             }
@@ -2905,13 +2912,21 @@ impl App {
         if self.store.is_none() {
             return Vec::new();
         }
-        let direct = self
+        let kind = self
             .sidebar
             .selected
             .as_ref()
             .and_then(|id| self.store.as_ref()?.channel(id).ok().flatten())
-            .is_some_and(|channel| channel.channel_type == "D" || channel.channel_type == "G");
+            .map(|channel| channel.channel_type);
+        let direct = matches!(kind.as_deref(), Some("D" | "G"));
         let mut offered = header::offered(direct);
+        // A group's name is cut short past four or five people, so who is in
+        // it has to be somewhere else; and adding somebody starts a new group
+        // with them in it, the server never adding to one.
+        if kind.as_deref() == Some("G") {
+            offered.push(header::Act::Info);
+            offered.push(header::Act::Add);
+        }
         // A channel only being looked at has no membership to mute, leave or
         // add people to: the server refuses all three.
         if self.previewing().is_some() {
@@ -3420,6 +3435,21 @@ impl App {
                 let Some(channel) = self.sidebar.selected.clone() else {
                     return;
                 };
+                // A group: who is in it first, so the new one starts with them.
+                let group = self
+                    .store
+                    .as_ref()
+                    .and_then(|store| store.channel(&channel).ok().flatten())
+                    .is_some_and(|found| found.channel_type == "G");
+                if group {
+                    if let Some(link) = self.link.as_ref() {
+                        link.send(matterless_view::live::Ask::Members {
+                            channel_id: channel.clone(),
+                        });
+                        self.adding_to = Some(channel);
+                    }
+                    return;
+                }
                 let mut input = std::mem::take(&mut self.input);
                 self.switcher.show(&mut self.fonts, &mut input);
                 self.switcher
@@ -7072,6 +7102,8 @@ impl App {
             .store
             .as_ref()
             .and_then(|store| store.channel(&channel).ok().flatten())
+            // A group's name is a hash nobody types.
+            .filter(|found| found.channel_type != "G")
             .map(|found| format!("~{}", found.name))
             .unwrap_or_default();
         self.members
@@ -9224,6 +9256,30 @@ impl App {
             }
             Err(why) => eprintln!("{channel}: {why}"),
         }
+    }
+
+    /// Opens a new group holding everybody in this one but the reader, for
+    /// them to add somebody to.
+    fn start_group_from(&mut self, members: &[matterless_view::members::Member]) {
+        let people = members
+            .iter()
+            .filter(|member| member.user_id != self.me)
+            .map(|member| matterless_view::switcher::Match {
+                id: member.user_id.clone(),
+                label: member.username.clone(),
+                direct: true,
+                reach: matterless_view::switcher::Reach::Direct,
+                face: Some(matterless_view::switcher::Face {
+                    user_id: member.user_id.clone(),
+                    avatar_at: member.avatar_at,
+                }),
+            })
+            .collect();
+        let mut input = std::mem::take(&mut self.input);
+        self.switcher.show(&mut self.fonts, &mut input);
+        self.switcher.picking(people);
+        self.input = input;
+        self.redraw();
     }
 
     /// Asks the server what the switcher's letters could still mean, once per
@@ -12494,6 +12550,79 @@ mod tests {
             }],
         });
         assert_eq!(rows(&app), 1, "the server's answer was not listed");
+    }
+
+    /// A group shows who is in it and lets somebody be added: Add asks who is
+    /// in it, then opens a new group holding everybody but the reader.
+    #[test]
+    fn adding_to_a_group_starts_a_new_one_with_its_members() {
+        use matterless_view::header;
+        use matterless_view::live::{Ask, Update};
+        let store = matterless_store::Store::open_in_memory().expect("a store");
+        let group: matterless_core::model::Channel = serde_json::from_value(serde_json::json!({
+            "id": "g1", "team_id": "", "type": "G", "name": "hash",
+            "display_name": "a, b, c, d", "total_msg_count": 0, "total_msg_count_root": 0,
+            "last_post_at": 0, "delete_at": 0
+        }))
+        .expect("a group");
+        store.upsert_channels(&[group]).expect("stored");
+        let everybody: Vec<String> = std::iter::once("me".to_string())
+            .chain((1..=7).map(|at| format!("u{at}")))
+            .collect();
+        let users: Vec<matterless_core::model::User> = everybody
+            .iter()
+            .map(|id| {
+                serde_json::from_value(serde_json::json!({ "id": id, "username": id }))
+                    .expect("a user")
+            })
+            .collect();
+        store.upsert_users(&users).expect("stored");
+        // A conversation with nothing in it opens as the sample.
+        let said: matterless_core::model::Post = serde_json::from_value(serde_json::json!({
+            "id": "p1", "channel_id": "g1", "user_id": "u1", "root_id": "",
+            "create_at": 1000, "update_at": 1000, "message": "hello"
+        }))
+        .expect("a post");
+        store.upsert_posts(&[said]).expect("stored");
+        let mut app = App::over(
+            Some(std::sync::Arc::new(store)),
+            "me".to_string(),
+            Some("g1".to_string()),
+        );
+        app.relayout();
+        let (link, mut asked) = matterless_view::live::unconnected();
+        app.link = Some(link);
+
+        assert_eq!(app.sidebar.selected.as_deref(), Some("g1"));
+        let offers = app.header_offers();
+        assert!(
+            offers.contains(&header::Act::Info),
+            "no way to see who is in it"
+        );
+        assert!(offers.contains(&header::Act::Add), "no way to add somebody");
+        assert!(
+            !offers.contains(&header::Act::Leave),
+            "a group cannot be left"
+        );
+
+        app.act_on_header(header::Act::Add);
+        match asked.try_recv() {
+            Ok(Ask::Members { channel_id }) => assert_eq!(channel_id, "g1"),
+            other => panic!("its members were not asked for: {other:?}"),
+        }
+        assert!(!app.switcher.open, "opened before knowing who is in it");
+        app.apply(Update::Members {
+            channel_id: "g1".to_string(),
+            user_ids: everybody.clone(),
+        });
+        assert!(app.switcher.open, "the new group was not offered");
+        let picked: Vec<&str> = app
+            .switcher
+            .picked()
+            .iter()
+            .map(|one| one.id.as_str())
+            .collect();
+        assert_eq!(picked, &everybody[1..], "everybody but the reader");
     }
 
     fn typed(app: &mut App, text: &str) {
