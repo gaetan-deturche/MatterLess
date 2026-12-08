@@ -1714,12 +1714,14 @@ impl Stream {
             let under =
                 on_cross || input.hovered() == Some(self.preview_name(index, ordinal).as_str());
             // Corners cut on the right only: `border-radius: 0 5px 5px 0`.
+            // Raised, as an attachment's card is: in the ground it showed only
+            // inside the hovered row's tint.
             into.scene.rounded(
                 rect.x,
                 rect.y,
                 rect.width,
                 rect.height,
-                into.palette.ground,
+                into.palette.surface,
                 CARD,
             );
             // The bar takes the signal colour under the pointer, which is the
@@ -1747,7 +1749,7 @@ impl Stream {
                         cross.y,
                         cross.width,
                         cross.height,
-                        into.palette.hover,
+                        into.palette.raised,
                         4.0,
                     );
                 }

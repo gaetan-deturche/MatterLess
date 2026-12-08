@@ -1196,6 +1196,63 @@ fn a_quoted_card_goes_to_the_message() {
     );
 }
 
+/// A card stands off the conversation with the pointer elsewhere. Filled in
+/// the conversation's own ground, it showed only on the row under the pointer,
+/// whose tint was then around it.
+#[test]
+fn a_card_shows_with_the_pointer_elsewhere() {
+    use matterless_paint::{Painter, Palette, Piece, Scene};
+
+    for palette in [Palette::default(), Palette::light()] {
+        let mut fonts = Fonts::new();
+        let mut painter = Painter::new();
+        let mut scene = Scene::default();
+        let mut stream = carded(&mut fonts);
+        stream.draw(
+            &mut crate::sidebar::Canvas {
+                scene: &mut scene,
+                painter: &mut painter,
+                fonts: &mut fonts,
+                palette: &palette,
+            },
+            panel(),
+            &Input::default(),
+            &std::collections::HashMap::new(),
+        );
+        let placed = stream.boxes(panel(), None);
+        for name in ["stream/row/0/preview/0", "stream/row/0/preview/1"] {
+            let rect = placed
+                .iter()
+                .find(|item| item.name == name)
+                .unwrap_or_else(|| panic!("{name} is placed"))
+                .rect;
+            let colour = scene
+                .layers
+                .iter()
+                .flat_map(|layer| layer.pieces.iter())
+                .find_map(|piece| match piece {
+                    Piece::Fill {
+                        x,
+                        y,
+                        width,
+                        height,
+                        colour,
+                        ..
+                    } if (*x, *y, *width, *height) == (rect.x, rect.y, rect.width, rect.height) => {
+                        Some(*colour)
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("{name} has no ground"));
+            assert_ne!(
+                colour, palette.ground,
+                "{name} is the conversation's colour"
+            );
+            assert_ne!(colour, palette.hover, "{name} is the hovered row's colour");
+        }
+    }
+}
+
 /// In a wide column a quoted message's card spans it, as the message does,
 /// while a page's card keeps to its 520.
 #[test]
