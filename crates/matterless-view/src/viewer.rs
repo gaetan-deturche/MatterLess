@@ -773,7 +773,7 @@ impl Viewer {
         let end = self
             .button_rects(window)
             .iter()
-            .map(|(_, rect)| rect.x - GAP)
+            .map(|(_, rect)| rect.x - GAP * 2.0)
             .fold(bar.right() - PADDING, f32::min);
         Some(Rect::new(
             end - LEVEL,
@@ -788,11 +788,20 @@ impl Viewer {
         let level = self.level_rect(window)?;
         let bar = self.bar_rect(window);
         Some(Rect::new(
-            level.x - 4.0 - BUTTON,
+            level.x - GAP - BUTTON,
             bar.y + (bar.height - BUTTON) / 2.0,
             BUTTON,
             BUTTON,
         ))
+    }
+
+    /// How wide the time under a video is: as wide as its length written
+    /// twice, so it neither runs into the volume nor leaves a hole before it.
+    fn time_width(&self) -> f32 {
+        let length = clock(self.playback.map_or(0.0, |playback| playback.duration));
+        let digits = length.chars().filter(char::is_ascii_digit).count();
+        // Both times, then " / " and the colons, which are much narrower.
+        (digits * 2) as f32 * TIME_DIGIT + (length.len() * 2 + 3 - digits * 2) as f32 * TIME_MARK
     }
 
     /// Silenced, or not. Sound back with the slider at nothing would be no
@@ -811,13 +820,13 @@ impl Viewer {
         let play = self.on_rect(window)?;
         let bar = self.bar_rect(window);
         let end = match self.mute_rect(window) {
-            Some(mute) => mute.x - GAP,
+            Some(mute) => mute.x - GAP * 2.0,
             None => self
                 .button_rects(window)
                 .iter()
                 .map(|(_, rect)| rect.x)
                 .fold(bar.right() - PADDING, f32::min),
-        } - TIME
+        } - self.time_width()
             - GAP;
         let x = play.right() + GAP * 2.0;
         Some(Rect::new(
@@ -1031,7 +1040,7 @@ impl Viewer {
             && let (Some(level), Some((x, _))) = (self.level_rect(window), input.pointer_at())
         {
             let now = Loudness {
-                volume: ((x - level.x) / level.width).clamp(0.0, 1.0),
+                volume: ((x - level.x - KNOB) / (level.width - KNOB * 2.0)).clamp(0.0, 1.0),
                 muted: false,
             };
             if now == self.loudness {
@@ -1465,12 +1474,15 @@ impl Viewer {
                     Run::mark(16.0),
                 );
                 scene.glyphs(glyphs, palette.ink, palette.faint);
+                // The knob's travel stops short of the ends so that it stays
+                // inside the slider, off the buttons beside it.
+                let (rail, along) = (level.x + KNOB, level.width - KNOB * 2.0);
                 let groove = level.y + level.height / 2.0 - 2.0;
-                scene.rounded(level.x, groove, level.width, 4.0, palette.raised, 2.0);
-                let reached = level.width * if muted { 0.0 } else { volume };
-                scene.rounded(level.x, groove, reached.max(4.0), 4.0, lit, 2.0);
+                scene.rounded(rail, groove, along, 4.0, palette.raised, 2.0);
+                let reached = along * if muted { 0.0 } else { volume };
+                scene.rounded(rail, groove, reached.max(4.0), 4.0, lit, 2.0);
                 scene.rounded(
-                    level.x + reached - 6.0,
+                    rail + reached - KNOB,
                     level.y + level.height / 2.0 - 6.0,
                     12.0,
                     12.0,
@@ -1587,8 +1599,12 @@ impl Viewer {
 /// the window delivers over a few frames.
 const WHEELED: f32 = 40.0;
 
-/// How wide the time under a video is kept: "1:02:03 / 1:02:03".
-const TIME: f32 = 116.0;
+/// How wide a digit of the time under a video is, and its other characters.
+const TIME_DIGIT: f32 = 7.0;
+const TIME_MARK: f32 = 3.6;
+
+/// Half a slider knob: how far it reaches either side of where it stands.
+const KNOB: f32 = 6.0;
 
 /// How long the slider for a video's loudness is.
 const LEVEL: f32 = 72.0;
