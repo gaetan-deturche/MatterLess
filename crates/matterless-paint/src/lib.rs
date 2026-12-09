@@ -1454,6 +1454,9 @@ impl Painter {
         // Where each pressable run ended up, per line, widened glyph by glyph
         // the same way an emoji's room is.
         let mut presses: Presses = Vec::new();
+        // Which span the last press box reached: the same person named twice
+        // on a line is two boxes, not one over the words between them.
+        let mut press_span: Option<usize> = None;
         let mut code: Vec<CodeBox> = Vec::new();
         // Which span the last box of code belongs to: two runs of `code` on
         // one line are two boxes, not one reaching across the words between.
@@ -1488,9 +1491,16 @@ impl Painter {
                     // One box per line the run spans, widened glyph by glyph:
                     // a link that wraps is pressable on both halves rather
                     // than on one box straddling the gap between them.
+                    // A link's words in several spans -- one bold -- are next
+                    // to each other; a span between is somewhere else. A
+                    // person's tag is one span, and two tags are never one.
+                    let adjoining = press_span.is_some_and(|last| {
+                        at == last || (at == last + 1 && !matches!(press, Press::Person(_)))
+                    });
                     match presses.last_mut() {
                         Some(last)
                             if last.press == *press
+                                && adjoining
                                 && (last.y - (y + run.line_top)).abs() < 0.5 =>
                         {
                             last.width = (glyph.x + x + glyph.w - last.x).max(last.width);
@@ -1503,6 +1513,7 @@ impl Painter {
                             press: press.clone(),
                         }),
                     }
+                    press_span = Some(at);
                 }
                 if marks(glyph.metadata, EMOJI) {
                     // Widened to cover every space of the placeholder, so the
@@ -1691,6 +1702,56 @@ mod tests {
             following: false,
             previews,
         }
+    }
+
+    /// The same person named twice on a line is pressed, and dressed, twice.
+    /// The box was widened to every glyph with the same press on the line, so
+    /// it ran from the first name over everything said up to the second.
+    #[test]
+    fn a_person_named_twice_on_a_line_is_two_presses() {
+        use matterless_layout::row::Press;
+        use matterless_render::markdown::Node;
+
+        let mut fonts = Fonts::new();
+        let mut painter = Painter::new();
+        let theme = Theme::default();
+        let mut row = post(Vec::new());
+        let marko = || Node::UserMention {
+            username: "marko".into(),
+            everyone: false,
+        };
+        row.nodes = Arc::new(vec![Node::Paragraph {
+            children: vec![
+                marko(),
+                Node::Text {
+                    value: " . Can you add it? ".into(),
+                },
+                marko(),
+            ],
+        }]);
+        let laid = lay_out(&mut fonts, &Row::Post { post: row }, &theme);
+        let pieces = painter.pieces_of(
+            &mut fonts,
+            &laid,
+            0.0,
+            &theme,
+            &Palette::default(),
+            &HashMap::new(),
+        );
+        let marked: Vec<f32> = pieces
+            .iter()
+            .filter_map(|piece| match piece {
+                Piece::Press { press, width, .. } if *press == Press::Person("marko".into()) => {
+                    Some(*width)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(marked.len(), 2, "one box over both: {marked:?}");
+        assert!(
+            (marked[0] - marked[1]).abs() < 0.5,
+            "the two names are not the same width: {marked:?}"
+        );
     }
 
     /// The unread line is drawn on the join, with a plate under its words.
