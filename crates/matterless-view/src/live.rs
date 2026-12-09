@@ -150,6 +150,8 @@ pub enum Update {
     },
     /// A conversation is ready to be opened, having been joined or created.
     Reached { channel_id: String },
+    /// The reader is no longer in this channel, having left it.
+    Left { channel_id: String },
     /// A channel the reader is not in, with its recent messages in the store,
     /// to be read before joining it.
     Preview {
@@ -1358,6 +1360,7 @@ async fn run(
                                 {
                                     wake.wake(Update::Membership(mode));
                                 }
+                                wake.wake(Update::Left { channel_id });
                             }
                             Err(error) => eprintln!("leaving {channel_id}: {error}"),
                         }

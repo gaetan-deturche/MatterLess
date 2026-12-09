@@ -1995,6 +1995,41 @@ impl App {
                 self.sidebar.selected = Some(channel_id.clone());
                 self.open_channel(&channel_id);
             }
+            // Left while it was open: its messages stayed on screen, with
+            // nothing left to say the reader was no longer in it. The team's
+            // town square, as the official client goes to, or the first
+            // channel there is.
+            Update::Left { channel_id } => {
+                if self.sidebar.selected.as_deref() != Some(channel_id.as_str()) {
+                    return;
+                }
+                let Some(store) = self.store.clone() else {
+                    return;
+                };
+                let team = store
+                    .channel(&channel_id)
+                    .ok()
+                    .flatten()
+                    .map(|channel| channel.team_id);
+                let mine: Vec<String> = self
+                    .sidebar
+                    .entries
+                    .iter()
+                    .filter_map(|entry| match entry {
+                        Entry::Channel { id, .. } if *id != channel_id => Some(id.clone()),
+                        _ => None,
+                    })
+                    .collect();
+                let square = mine.iter().find(|id| {
+                    store.channel(id).ok().flatten().is_some_and(|channel| {
+                        channel.name == "town-square" && Some(&channel.team_id) == team.as_ref()
+                    })
+                });
+                if let Some(next) = square.or(mine.first()).cloned() {
+                    self.sidebar.selected = Some(next.clone());
+                    self.open_channel(&next);
+                }
+            }
             Update::Preview { channel, post_id } => {
                 let id = channel.id.clone();
                 println!("looking at {} before joining it", channel.name);
@@ -12859,6 +12894,71 @@ mod tests {
             });
         assert!(grounded, "the join bar has no ground of its own");
     }
+
+    /// Leaving the open channel goes to the team's town square. The window
+    /// stayed on the channel left, its row gone from the sidebar and nothing
+    /// else changed.
+    #[test]
+    fn leaving_the_open_channel_goes_to_the_town_square() {
+        use matterless_view::header;
+        use matterless_view::live::{Ask, Update};
+        let store = matterless_store::Store::open_in_memory().expect("a store");
+        let group: matterless_core::model::SidebarCategory =
+            serde_json::from_value(serde_json::json!({
+                "id": "t1-channels", "team_id": "t1", "type": "channels",
+                "display_name": "Channels", "channel_ids": ["c2", "ts"]
+            }))
+            .expect("a group");
+        store.upsert_sidebar("t1", &[group]).expect("stored");
+        let channels: Vec<matterless_core::model::Channel> = [("c2", "dev"), ("ts", "town-square")]
+            .iter()
+            .map(|(id, name)| {
+                serde_json::from_value(serde_json::json!({
+                    "id": id, "team_id": "t1", "type": "O", "name": name,
+                    "display_name": name, "total_msg_count": 0, "total_msg_count_root": 0,
+                    "last_post_at": 0, "delete_at": 0
+                }))
+                .expect("a channel")
+            })
+            .collect();
+        store.upsert_channels(&channels).expect("stored");
+        let said: matterless_core::model::Post = serde_json::from_value(serde_json::json!({
+            "id": "p1", "channel_id": "c2", "user_id": "u1", "root_id": "",
+            "create_at": 1000, "update_at": 1000, "message": "hello"
+        }))
+        .expect("a post");
+        store.upsert_posts(&[said]).expect("stored");
+        let mut app = App::over(
+            Some(std::sync::Arc::new(store)),
+            "me".to_string(),
+            Some("c2".to_string()),
+        );
+        app.relayout();
+        let (link, mut asked) = matterless_view::live::unconnected();
+        app.link = Some(link);
+        assert_eq!(app.sidebar.selected.as_deref(), Some("c2"));
+
+        app.act_on_header(header::Act::Leave);
+        loop {
+            match asked.try_recv() {
+                Ok(Ask::Leave { channel_id }) => {
+                    assert_eq!(channel_id, "c2");
+                    break;
+                }
+                Ok(_) => continue,
+                Err(error) => panic!("the server was not asked to leave: {error:?}"),
+            }
+        }
+        app.apply(Update::Left {
+            channel_id: "c2".to_string(),
+        });
+        assert_eq!(
+            app.sidebar.selected.as_deref(),
+            Some("ts"),
+            "still on the channel left"
+        );
+    }
+
     fn typed(app: &mut App, text: &str) {
         app.input
             .apply(super::UiEvent::Typed(text.to_string()), &[]);
