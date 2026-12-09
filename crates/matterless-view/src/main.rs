@@ -818,6 +818,9 @@ struct App {
     /// Not `offer`, which is a new version waiting to be installed. Two
     /// things called the offer in one window is one too many.
     naming: matterless_view::offer::Offer,
+    /// The box the list of names was offered for, given the caret back when
+    /// a press on the list takes it.
+    naming_for: Option<String>,
     /// The conversations this reader has been in, for the back button.
     visited: matterless_view::places::Places,
     /// Whether the channel being opened is a step through `visited` rather
@@ -1092,6 +1095,7 @@ impl App {
             // frame: a window that has not tried yet is not offline.
             offline: None,
             naming: matterless_view::offer::Offer::default(),
+            naming_for: None,
             visited: matterless_view::places::Places::default(),
             stepping: false,
             presence: std::collections::HashMap::new(),
@@ -8021,6 +8025,7 @@ impl App {
                 .collect(),
         };
         self.naming.show(sigil, &said, found);
+        self.naming_for = self.input.focus().map(str::to_string);
         self.naming.below = which == Which::Search;
         self.naming.from = match which {
             Which::Search => box_of.typed_from(typed_in, said.len()),
@@ -8036,6 +8041,17 @@ impl App {
     fn answered_the_offer(&mut self) -> bool {
         if !self.naming.open() {
             return false;
+        }
+        // Focus follows a press, so one on a name took the caret off the box
+        // and the list, no longer the box's, closed before the click came.
+        if let Some(owner) = self.naming_for.clone()
+            && self.input.focus().is_some_and(|focus| {
+                focus
+                    .strip_prefix(matterless_view::offer::NAME)
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+            })
+        {
+            self.input.focus_on(owner);
         }
         let mut input = std::mem::take(&mut self.input);
         let chose = self.naming.react(&input);
@@ -13144,6 +13160,46 @@ mod tests {
             app.tooltip.shown(),
             Some("En vacances"),
             "hovering says nothing"
+        );
+    }
+
+    /// A name in the list a half-typed mention opens is chosen by a click, as
+    /// by Return. The press took the caret off the box, so the list closed
+    /// before the button came up: only the keyboard could choose.
+    #[test]
+    fn a_name_offered_is_chosen_by_a_click() {
+        use super::{UiEvent, composer};
+        let store = matterless_store::Store::open_in_memory().expect("a store");
+        let ada: matterless_core::User = serde_json::from_value(serde_json::json!({
+            "id": "u2", "username": "ada", "first_name": "Ada", "last_name": "Lovelace"
+        }))
+        .expect("a person");
+        store.upsert_users(&[ada]).expect("stored");
+        let mut app = App::over(Some(std::sync::Arc::new(store)), "me".to_string(), None);
+        app.relayout();
+        app.input.focus_on(composer::NAME);
+        typed(&mut app, "hi @ad");
+        assert!(app.naming.open(), "nobody offered");
+
+        let row = app
+            .targets()
+            .into_iter()
+            .find(|placed| placed.name == "offer/row/0")
+            .expect("the first name")
+            .rect;
+        app.point_at(row.x + row.width / 2.0, row.y + row.height / 2.0);
+        for event in [UiEvent::PointerPressed, UiEvent::PointerReleased] {
+            let boxes = app.targets();
+            app.input.apply(event, &boxes);
+            app.react();
+            app.input.settle();
+        }
+        assert_eq!(app.composer.text(), "hi @ada ");
+        assert!(!app.naming.open(), "the list stayed up");
+        assert_eq!(
+            app.input.focus(),
+            Some(composer::NAME),
+            "the caret left the box"
         );
     }
 
