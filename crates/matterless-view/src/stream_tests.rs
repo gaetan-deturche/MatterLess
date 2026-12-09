@@ -1604,11 +1604,10 @@ fn the_wheel_scrolls_the_panel_it_is_over_and_stops_at_the_end() {
 /// A picture's box is filled, then the mini preview, then the picture -- in
 /// that order, because the scene is painted in the order it is built.
 ///
-/// Drawn one on top of the other rather than one instead of the other: nothing
-/// has to notice the moment the real bytes land, and nothing has to be taken
-/// away when they do. Get the order wrong and the blurred kilobyte covers the
-/// picture it was standing in for -- which is the same mistake this file has
-/// now made in five other places.
+/// Get the order wrong and the blurred kilobyte covers the picture it was
+/// standing in for -- which is the same mistake this file has now made in five
+/// other places. And it stands in only until that picture is here: left under
+/// it, the JPEG's blur showed through every clear pixel of a PNG.
 #[test]
 fn a_picture_is_drawn_over_its_own_placeholder() {
     use matterless_paint::{Painter, Palette, Piece, Scene};
@@ -1658,7 +1657,13 @@ fn a_picture_is_drawn_over_its_own_placeholder() {
             .iter()
             .position(|piece| matches!(piece, Piece::Image { key, .. } if key == wanted))
     };
-    let mini = at("mini/f1").expect("the placeholder is drawn");
+    let mini = pieces
+        .iter()
+        .position(|piece| {
+            matches!(piece, Piece::Standin { key, until, .. }
+                if key == "mini/f1" && until == "preview/f1")
+        })
+        .expect("the placeholder is drawn, until the picture it stands in for is here");
     let real = at("preview/f1").expect("the picture is drawn");
     assert!(
         mini < real,

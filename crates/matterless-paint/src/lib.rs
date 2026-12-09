@@ -355,6 +355,19 @@ pub enum Piece {
         /// what a face is drawn as.
         radius: f32,
     },
+    /// A picture holding the place of another, drawn only until that one has
+    /// arrived: left under it, it shows through wherever the real one is
+    /// transparent.
+    Standin {
+        x: f32,
+        y: f32,
+        width: f32,
+        height: f32,
+        key: String,
+        radius: f32,
+        /// The picture it stands in for.
+        until: String,
+    },
     /// The picture a reader has opened, drawn from a texture of its own.
     ///
     /// Not the atlas, deliberately. The atlas is a fixed sheet shared by every
@@ -1220,6 +1233,13 @@ impl Painter {
                 // shows the room was reserved without pretending to bytes it
                 // never fetched.
                 Piece::Image {
+                    x,
+                    y,
+                    width,
+                    height,
+                    ..
+                }
+                | Piece::Standin {
                     x,
                     y,
                     width,

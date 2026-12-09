@@ -2531,17 +2531,22 @@ impl Stream {
                 // so the box holds the right picture, blurred, while the real
                 // bytes are on their way.
                 //
-                // Under the real one rather than instead of it: when the real
-                // one lands it is simply drawn on top, and nothing has to
-                // notice that it did.
+                // Gone once the real one lands rather than left under it: a
+                // JPEG has no transparency, so its blur showed through every
+                // clear pixel of a PNG drawn over it.
+                let key = match file.video {
+                    true => poster_key(&file.id),
+                    false => picture_key(file),
+                };
                 if file.mini_preview.is_some() {
-                    pieces.push(matterless_paint::Piece::Image {
+                    pieces.push(matterless_paint::Piece::Standin {
                         x: at.x,
                         y: at.y,
                         width: at.width,
                         height: at.height,
                         key: mini_key(&file.id),
                         radius: CARD,
+                        until: key.clone(),
                     });
                 }
                 pieces.push(matterless_paint::Piece::Image {
@@ -2549,10 +2554,7 @@ impl Stream {
                     y: at.y,
                     width: at.width,
                     height: at.height,
-                    key: match file.video {
-                        true => poster_key(&file.id),
-                        false => picture_key(file),
-                    },
+                    key,
                     radius: CARD,
                 });
                 pieces
@@ -3743,8 +3745,8 @@ pub fn looking_at(post: &matterless_render::PostRow) -> Vec<crate::viewer::Looki
 
 /// What an attachment's mini preview is called.
 ///
-/// Its own name rather than the picture's, because both are drawn: the real
-/// one goes over it when it arrives. No route answers to `mini`, which is what
+/// Its own name rather than the picture's, because it stands in for that one
+/// until it arrives. No route answers to `mini`, which is what
 /// keeps anything from trying to fetch one -- the bytes are in the message.
 pub fn mini_key(file_id: &str) -> String {
     format!("mini/{file_id}")
@@ -3871,6 +3873,23 @@ pub(crate) fn shift(piece: matterless_paint::Piece, by: f32) -> matterless_paint
             height,
             key,
             radius,
+        },
+        Piece::Standin {
+            x,
+            y,
+            width,
+            height,
+            key,
+            radius,
+            until,
+        } => Piece::Standin {
+            x: x + by,
+            y,
+            width,
+            height,
+            key,
+            radius,
+            until,
         },
     }
 }

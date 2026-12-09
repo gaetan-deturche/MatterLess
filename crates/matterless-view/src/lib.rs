@@ -235,6 +235,8 @@ pub fn vertices_of(
                     soft(*softness),
                 );
             }
+            // Its picture is here, and covers it.
+            Piece::Standin { until, .. } if atlas.image(until).is_some() => {}
             Piece::Image {
                 x,
                 y,
@@ -242,6 +244,15 @@ pub fn vertices_of(
                 height,
                 key,
                 radius,
+            }
+            | Piece::Standin {
+                x,
+                y,
+                width,
+                height,
+                key,
+                radius,
+                ..
             } => {
                 // Nothing until the bytes have arrived. The layout already
                 // reserved the room, so an absent picture leaves a gap rather
