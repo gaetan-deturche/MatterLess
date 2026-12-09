@@ -1507,7 +1507,7 @@ impl App {
         // The version is part of what the picture is called, so it has to be
         // the same one the conversation uses -- otherwise the same face is
         // fetched twice and held twice under two names.
-        let faces: std::collections::HashMap<String, i64> = {
+        let people: std::collections::HashMap<String, matterless_core::User> = {
             let mut wanted: Vec<String> = groups
                 .iter()
                 .flat_map(|group| group.channels.iter())
@@ -1517,14 +1517,13 @@ impl App {
             wanted.dedup();
             store
                 .and_then(|store| store.users_by_ids(&wanted).ok())
-                .map(|found| {
-                    found
-                        .into_iter()
-                        .map(|(id, user)| (id, user.last_picture_update))
-                        .collect()
-                })
                 .unwrap_or_default()
         };
+        let faces: std::collections::HashMap<String, i64> = people
+            .iter()
+            .map(|(id, user)| (id.clone(), user.last_picture_update))
+            .collect();
+        let statuses = statuses_of(store, &people);
         // Said once, at the top, rather than in whichever channel happens to
         // be open: who the reader is has nothing to do with which conversation
         // they are reading.
@@ -1554,6 +1553,14 @@ impl App {
             entries.push(Entry::Drafts { count: drafts });
         }
         let row = |channel: matterless_sidebar::ChannelSummary| Entry::Channel {
+            // Only a one-to-one: a group's members each have their own.
+            custom_status: match channel.channel_type == "D" {
+                true => channel
+                    .counterpart_id
+                    .as_deref()
+                    .and_then(|who| statuses.get(who).cloned()),
+                false => None,
+            },
             counterpart_avatar_at: channel
                 .counterpart_id
                 .as_deref()
@@ -5793,6 +5800,21 @@ impl App {
         if let Some(thread) = self.thread.as_ref() {
             names.extend(matterless_view::feed::unknown_emoji(&store, &thread.rows));
         }
+        // A status set with an emoji neither standard nor looked up yet.
+        let set: Vec<String> = self
+            .sidebar
+            .entries
+            .iter()
+            .filter_map(|entry| match entry {
+                Entry::Channel {
+                    custom_status: Some(status),
+                    ..
+                } if status.picture.is_none() => Some(status.emoji.clone()),
+                _ => None,
+            })
+            .collect();
+        let known = store.known_emoji(&set).unwrap_or_default();
+        names.extend(set.into_iter().filter(|name| !known.contains_key(name)));
         let asking: Vec<String> = names
             .into_iter()
             // The asked set is what stops the same name going out once a frame
@@ -5810,6 +5832,8 @@ impl App {
         let Some(store) = self.store.clone() else {
             return;
         };
+        // A status somebody set with one of the team's own emoji.
+        self.rebuild_sidebar();
         self.stream.custom = matterless_view::feed::custom_emoji(&store, &self.stream.rows);
         if let Some(thread) = self.thread.as_mut() {
             thread.custom = matterless_view::feed::custom_emoji(&store, &thread.rows);
@@ -10608,6 +10632,17 @@ impl App {
         };
         match emoji {
             Some(emoji) => self.tooltip.follows_emoji(&emoji),
+            // The status somebody set beside their name: the emoji, over their
+            // words and until when.
+            None if let Some(status) = hovered
+                .as_deref()
+                .filter(|name| name.starts_with("sidebar/channel/"))
+                .zip(at)
+                .and_then(|(_, (x, y))| self.sidebar.status_under(x, y)) =>
+            {
+                let says = status.name.clone();
+                self.tooltip.follows_mark(&status, says);
+            }
             None => {
                 self.tooltip.follows(hovered.as_deref(), at, |_| {
                     (!explained.is_empty()).then_some(explained)
@@ -12340,6 +12375,62 @@ fn lifts_unreads(store: &matterless_store::Store, me: &str) -> bool {
         == Some("true")
 }
 
+/// The statuses these people set, as the sidebar draws them: an emoji -- from
+/// the font, or the team's own by its picture -- and what hovering it says.
+/// Ended ones are left out, by the reader's clock.
+fn statuses_of(
+    store: Option<&matterless_store::Store>,
+    people: &std::collections::HashMap<String, matterless_core::User>,
+) -> std::collections::HashMap<String, matterless_view::sidebar::Status> {
+    let now = matterless_view::clock::now() * 1000;
+    let offset = matterless_view::clock::utc_offset_minutes();
+    let set: Vec<(String, matterless_core::model::CustomStatus)> = people
+        .iter()
+        .filter_map(|(id, user)| Some((id.clone(), user.custom_status(now)?)))
+        .collect();
+    let names: Vec<String> = set.iter().map(|(_, status)| status.emoji.clone()).collect();
+    let custom = store
+        .and_then(|store| store.known_emoji(&names).ok())
+        .unwrap_or_default();
+    set.into_iter()
+        .map(|(id, status)| {
+            // Words with no emoji get the one the official client gives them.
+            let emoji = match status.emoji.is_empty() {
+                true => "speech_balloon".to_string(),
+                false => status.emoji.clone(),
+            };
+            let picture = match matterless_render::emoji::character_for(&emoji) {
+                Some(character) => Some(matterless_view::tooltip::Picture::Character(character)),
+                None => custom.get(&emoji).filter(|id| !id.is_empty()).map(|id| {
+                    matterless_view::tooltip::Picture::Image(
+                        matterless_view::stream::emoji_key_sized(
+                            id,
+                            matterless_view::stream::EMOJI_SHOWN,
+                        ),
+                    )
+                }),
+            };
+            let until = status
+                .ends_at()
+                .map(|ends| matterless_layout::row::until(ends, now, offset));
+            let says = match (status.text.is_empty(), until) {
+                (false, Some(until)) => format!("{}\n{until}", status.text),
+                (false, None) => status.text.clone(),
+                (true, Some(until)) => until,
+                (true, None) => format!(":{emoji}:"),
+            };
+            (
+                id,
+                matterless_view::sidebar::Status {
+                    emoji,
+                    picture,
+                    says,
+                },
+            )
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::{Act, App, Driver, Rect, TYPING, TYPING_INSET, TYPING_PADDING, worth_raising};
@@ -12992,6 +13083,67 @@ mod tests {
             app.sidebar.selected.as_deref(),
             Some("ts"),
             "still on the channel left"
+        );
+    }
+
+    /// The status somebody set beside their name -- an emoji, and what hovering
+    /// it says -- after their name in the direct messages. The official client
+    /// shows it there; this list showed the name alone, and a reader had no way
+    /// to see who was away until when.
+    #[test]
+    fn a_direct_message_shows_the_status_its_person_set() {
+        let store = matterless_store::Store::open_in_memory().expect("a store");
+        let group: matterless_core::model::SidebarCategory =
+            serde_json::from_value(serde_json::json!({
+                "id": "t1-dms", "team_id": "t1", "type": "direct_messages",
+                "display_name": "Direct messages", "channel_ids": ["dm"]
+            }))
+            .expect("a group");
+        store.upsert_sidebar("t1", &[group]).expect("stored");
+        let channel: matterless_core::model::Channel = serde_json::from_value(serde_json::json!({
+            "id": "dm", "team_id": "", "type": "D", "name": "me__u2",
+            "display_name": "", "total_msg_count": 0, "total_msg_count_root": 0,
+            "last_post_at": 0, "delete_at": 0
+        }))
+        .expect("a channel");
+        store.upsert_channels(&[channel]).expect("stored");
+        let away: matterless_core::User = serde_json::from_value(serde_json::json!({
+            "id": "u2", "username": "ada",
+            "props": { "customStatus":
+                "{\"emoji\":\"palm_tree\",\"text\":\"En vacances\",\"duration\":\"dont_clear\"}" }
+        }))
+        .expect("a person");
+        store.upsert_users(&[away]).expect("stored");
+        let mut app = App::over(Some(std::sync::Arc::new(store)), "me".to_string(), None);
+        app.relayout();
+        app.scene();
+
+        let row = app
+            .targets()
+            .into_iter()
+            .find(|placed| placed.name == "sidebar/channel/dm")
+            .expect("the conversation is listed")
+            .rect;
+        let middle = row.y + row.height / 2.0;
+        let x = (0..row.width as i32)
+            .map(|step| row.x + step as f32)
+            .find(|x| app.sidebar.status_under(*x, middle).is_some())
+            .expect("an emoji after the name");
+        let mark = app.sidebar.status_under(x, middle).expect("the emoji");
+        assert_eq!(
+            mark.picture,
+            Some(matterless_view::tooltip::Picture::Character(
+                "\u{1f334}".to_string()
+            )),
+            "the palm tree, from the emoji font"
+        );
+
+        app.point_at(x + 2.0, middle);
+        std::thread::sleep(matterless_view::tooltip::DWELL + std::time::Duration::from_millis(50));
+        assert_eq!(
+            app.tooltip.shown(),
+            Some("En vacances"),
+            "hovering says nothing"
         );
     }
 

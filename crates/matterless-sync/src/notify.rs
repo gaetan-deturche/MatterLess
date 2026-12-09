@@ -371,6 +371,7 @@ mod tests {
         notify_props.insert("first_name".into(), "false".into());
         notify_props.insert("mention_keys".into(), String::new());
         User {
+            props: Default::default(),
             id: "me".into(),
             username: "ada".into(),
             first_name: "Gaetan".into(),

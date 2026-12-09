@@ -109,7 +109,22 @@ pub enum Entry {
         /// name and nothing has to be evicted by hand -- and the same name the
         /// conversation uses, so one fetch serves both.
         counterpart_avatar_at: i64,
+        /// The status that person set beside their name -- an emoji, and
+        /// words said on hovering it -- while it lasts.
+        custom_status: Option<Status>,
     },
+}
+
+/// A status somebody set beside their name, as the list draws it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Status {
+    /// The emoji's name, `palm_tree`.
+    pub emoji: String,
+    /// What it is drawn as. `None` for a custom one not yet looked up, which
+    /// takes no room until it is.
+    pub picture: Option<crate::tooltip::Picture>,
+    /// What hovering it says: their words, and until when.
+    pub says: String,
 }
 
 /// What the group of conversations with something waiting is called, where
@@ -137,6 +152,10 @@ pub struct Sidebar {
     /// A channel dropped onto a category, by their ids, for the window to
     /// move. Taken by whoever acts on it.
     pub dropped: Option<(String, String)>,
+    /// Where each status emoji was last drawn, by its conversation, for the
+    /// tooltip: it has no box of its own, so hovering it does not take the
+    /// row's highlight or its press.
+    marks: std::cell::RefCell<Vec<(String, Rect)>>,
 }
 
 /// A channel row held down, which becomes a drag once the pointer leaves where
@@ -189,7 +208,29 @@ impl Sidebar {
             mentions_only: false,
             drag: None,
             dropped: None,
+            marks: std::cell::RefCell::default(),
         }
+    }
+
+    /// The status emoji under the pointer, for the tooltip: its key, where
+    /// it is, what it says and the emoji to show over the words.
+    pub fn status_under(&self, x: f32, y: f32) -> Option<crate::tooltip::Emoji> {
+        let marks = self.marks.borrow();
+        let (id, rect) = marks.iter().find(|(_, rect)| rect.holds(x, y))?;
+        let status = self.entries.iter().find_map(|entry| match entry {
+            Entry::Channel {
+                id: channel,
+                custom_status: Some(status),
+                ..
+            } if channel == id => Some(status),
+            _ => None,
+        })?;
+        Some(crate::tooltip::Emoji {
+            key: format!("sidebar/status/{id}"),
+            rect: *rect,
+            name: status.says.clone(),
+            picture: status.picture.clone(),
+        })
     }
 
     /// The channel being dragged and where the pointer is, once it has moved
@@ -362,6 +403,23 @@ impl Sidebar {
                 )),
                 _ => None,
             })
+            .chain(self.entries.iter().filter_map(|entry| match entry {
+                // A custom emoji someone set as their status, at the size the
+                // tooltip shows it, so one picture serves both.
+                Entry::Channel {
+                    custom_status:
+                        Some(Status {
+                            picture: Some(crate::tooltip::Picture::Image(key)),
+                            ..
+                        }),
+                    ..
+                } => Some((
+                    key.clone(),
+                    crate::stream::EMOJI_SHOWN,
+                    crate::stream::EMOJI_SHOWN,
+                )),
+                _ => None,
+            }))
             .collect()
     }
 
@@ -670,6 +728,7 @@ impl Sidebar {
             fonts,
             palette,
         } = into;
+        self.marks.borrow_mut().clear();
         scene.fill(
             within.x,
             within.y,
@@ -963,6 +1022,7 @@ impl Sidebar {
                     private,
                     counterpart,
                     counterpart_avatar_at,
+                    custom_status,
                 } => {
                     let chosen = self.selected.as_deref() == Some(id.as_str());
                     if chosen || input.hovered() == Some(name.as_str()) {
@@ -1075,11 +1135,18 @@ impl Sidebar {
                     // running under the scrollbar anyway, because the panel is
                     // wider than the rows inside it.
                     let left = row.rect.x + GUTTER;
+                    // The status they set, right after their name: room is
+                    // kept for it, so a long name is cut rather than the emoji.
+                    let mark = custom_status
+                        .as_ref()
+                        .and_then(|status| status.picture.as_ref());
+                    let kept = if mark.is_some() { MARK + GAP } else { 0.0 };
                     let room = pill
                         .as_ref()
                         .map(|(_, rect)| rect.x - GAP)
                         .unwrap_or(within.right() - TRACK)
-                        - left;
+                        - left
+                        - kept;
                     let named = matterless_layout::elided(fonts, label, room, name_style(loud));
                     let glyphs = painter.run(
                         fonts,
@@ -1093,6 +1160,21 @@ impl Sidebar {
                         },
                     );
                     scene.glyphs(glyphs, ink, palette.faint);
+                    if let Some(picture) = mark {
+                        let wide =
+                            matterless_layout::extent_of(fonts, &named, f32::MAX, name_style(loud))
+                                .width;
+                        let at = Rect::new(
+                            left + wide + GAP,
+                            row.rect.y + (row.rect.height - MARK) / 2.0,
+                            MARK,
+                            MARK,
+                        );
+                        draw_mark(scene, painter, fonts, palette, picture, at);
+                        if at.bottom() > within.y && at.y < within.bottom() {
+                            self.marks.borrow_mut().push((id.clone(), at));
+                        }
+                    }
 
                     if let Some((said, rect)) = pill {
                         draw_pill(
@@ -1370,6 +1452,8 @@ const RING: f32 = 1.5;
 /// A face in a row, which the app draws two pixels larger than the marks the
 /// other kinds of conversation get.
 const FACE: f32 = 18.0;
+/// The side of the status emoji after a name.
+const MARK: f32 = 16.0;
 /// Where the name starts: past the type icon and the gap after it.
 ///
 /// The gap clears the widest thing that column can hold, which is a mark and
@@ -1546,6 +1630,39 @@ fn count_style() -> matterless_layout::Style {
 
 /// And the same for a name, which is bold once its channel is unread: a bold
 /// name measured as a plain one is cut a letter or two short.
+/// A status emoji, in the square `at`: a standard one from the emoji font, a
+/// custom one from the atlas.
+fn draw_mark(
+    scene: &mut matterless_paint::Scene,
+    painter: &mut matterless_paint::Painter,
+    fonts: &mut matterless_layout::Fonts,
+    palette: &matterless_paint::Palette,
+    picture: &crate::tooltip::Picture,
+    at: Rect,
+) {
+    match picture {
+        crate::tooltip::Picture::Image(key) => scene.extend([matterless_paint::Piece::Image {
+            x: at.x,
+            y: at.y,
+            width: at.width,
+            height: at.height,
+            key: key.clone(),
+            radius: 0.0,
+        }]),
+        crate::tooltip::Picture::Character(character) => {
+            let size = at.height * 0.8;
+            let glyphs = painter.run(
+                fonts,
+                character,
+                at.x,
+                at.y,
+                Run::label(f32::MAX).sized(size),
+            );
+            scene.glyphs(glyphs, palette.ink, palette.faint);
+        }
+    }
+}
+
 fn name_style(bold: bool) -> matterless_layout::Style {
     matterless_layout::Style {
         size: 13.0,
@@ -1689,6 +1806,7 @@ mod tests {
     /// A channel row, said once so the walk's tests read as what they test.
     fn channel(id: &str, unread: i64, muted: bool) -> Entry {
         Entry::Channel {
+            custom_status: None,
             id: id.into(),
             label: id.into(),
             unread,
@@ -1855,6 +1973,7 @@ mod tests {
         let mut painter = Painter::new();
         let mut scene = Scene::default();
         let mut sidebar = Sidebar::new(vec![Entry::Channel {
+            custom_status: None,
             id: "d1".into(),
             label: "somebody".into(),
             unread: 0,
@@ -1921,6 +2040,7 @@ mod tests {
                 mentions: 1,
             },
             Entry::Channel {
+                custom_status: None,
                 id: "c1".into(),
                 label: "Dev".into(),
                 unread: 0,
@@ -2072,6 +2192,7 @@ mod tests {
                 fold: None,
             },
             Entry::Channel {
+                custom_status: None,
                 id: "one".into(),
                 label: "general".into(),
                 unread: 0,
@@ -2083,6 +2204,7 @@ mod tests {
                 counterpart_avatar_at: 0,
             },
             Entry::Channel {
+                custom_status: None,
                 id: "two".into(),
                 label: "random".into(),
                 unread: 3,
@@ -2307,6 +2429,7 @@ mod tests {
             folded: false,
         };
         let row = |id: &str, unread: i64| Entry::Channel {
+            custom_status: None,
             id: id.into(),
             label: id.into(),
             unread,
@@ -2401,6 +2524,7 @@ mod tests {
                 fold: None,
             },
             Entry::Channel {
+                custom_status: None,
                 id: "c1".into(),
                 label: "dev".into(),
                 unread: 0,
@@ -2504,6 +2628,7 @@ mod tests {
         let mut sidebar = Sidebar::new(
             (0..60)
                 .map(|index| Entry::Channel {
+                    custom_status: None,
                     id: format!("c{index}"),
                     label: format!("channel {index}"),
                     unread: 0,

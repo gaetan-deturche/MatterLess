@@ -557,6 +557,7 @@ fn an_author_resolves_to_a_name_and_falls_back_to_the_id() {
 #[test]
 fn the_display_preference_decides_which_name_is_shown() {
     let user = matterless_core::User {
+        props: Default::default(),
         id: "u1".into(),
         username: "amy.jones".into(),
         first_name: "Amy".into(),

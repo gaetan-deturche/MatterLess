@@ -2333,6 +2333,30 @@ pub fn when(at: i64, now: i64, offset_minutes: i32) -> String {
     }
 }
 
+/// When a status somebody set stops being true, as hovering it says: the time
+/// today, the day and time within the week, the date after that.
+pub fn until(at: i64, now: i64, offset_minutes: i32) -> String {
+    let day = |ms: i64| (ms / 1000 + i64::from(offset_minutes) * 60).div_euclid(86_400);
+    let (then, today) = (day(at), day(now));
+    let time = clock(at, offset_minutes);
+    match then - today {
+        ..=0 => format!("Until {time}"),
+        1 => format!("Until tomorrow {time}"),
+        2..=6 => format!(
+            "Until {} {time}",
+            WEEKDAYS[(then + 4).rem_euclid(7) as usize]
+        ),
+        _ => {
+            let (year, month, date) = civil_from_days(then);
+            let month = &MONTHS[(month - 1) as usize][..3];
+            match civil_from_days(today).0 == year {
+                true => format!("Until {date} {month}"),
+                false => format!("Until {date} {month} {year}"),
+            }
+        }
+    }
+}
+
 /// The side of the face on a quoted message's card.
 pub const PREVIEW_FACE: f32 = 20.0;
 
@@ -4573,5 +4597,24 @@ mod tests {
             first.y + 1.0 > header.y + header.height,
             "the code ground starts inside the header"
         );
+    }
+
+    /// A status's end, said as close as it is: a time today, a day and time
+    /// this week, a date after that.
+    #[test]
+    fn a_status_says_until_when_as_close_as_it_is() {
+        // Thursday 10 December 2026, 09:00 UTC, read at UTC+1.
+        let now = 1_796_893_200_000;
+        let hour = 3_600_000;
+        assert_eq!(super::until(now + 8 * hour, now, 60), "Until 18:00");
+        assert_eq!(
+            super::until(now + 32 * hour, now, 60),
+            "Until tomorrow 18:00"
+        );
+        assert_eq!(
+            super::until(now + 56 * hour, now, 60),
+            "Until Saturday 18:00"
+        );
+        assert_eq!(super::until(now + 10 * 24 * hour, now, 60), "Until 20 Dec");
     }
 }

@@ -29,6 +29,182 @@ pub struct User {
     pub notify_props: HashMap<String, String>,
     #[serde(default)]
     pub roles: String,
+    /// Whatever else the server keeps about them, as it sends it. The one read
+    /// here is `customStatus`: see [`User::custom_status`].
+    #[serde(default, deserialize_with = "null_as_empty")]
+    pub props: HashMap<String, serde_json::Value>,
+}
+
+/// An emoji and a few words somebody set beside their name -- "On holiday" --
+/// with when they stop being true.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
+pub struct CustomStatus {
+    #[serde(default)]
+    pub emoji: String,
+    #[serde(default)]
+    pub text: String,
+    /// `dont_clear`, `today`, `date_and_time`, ...: how `expires_at` was chosen.
+    #[serde(default)]
+    pub duration: String,
+    /// RFC 3339, in UTC. Empty, or meaningless under `dont_clear`, for a
+    /// status that never ends.
+    #[serde(default)]
+    pub expires_at: String,
+}
+
+impl CustomStatus {
+    /// When it stops being true, in milliseconds since the epoch.
+    ///
+    /// Never, for one set to stay -- which the server also writes as no
+    /// duration and an end in the year 1, Go's zero time. Read as a date, that
+    /// ended every such status two thousand years ago.
+    pub fn ends_at(&self) -> Option<Timestamp> {
+        if self.duration.is_empty() || self.duration == "dont_clear" {
+            return None;
+        }
+        rfc3339_ms(&self.expires_at).filter(|ends| *ends > 0)
+    }
+}
+
+impl User {
+    /// The status they set, unless it has run out by `now` or says nothing.
+    ///
+    /// Kept by the server as a JSON string inside `props`, and left there
+    /// after it expires: ending it is the reader's clock's job.
+    pub fn custom_status(&self, now: Timestamp) -> Option<CustomStatus> {
+        let status: CustomStatus = match self.props.get("customStatus")? {
+            serde_json::Value::String(said) if !said.is_empty() => {
+                serde_json::from_str(said).ok()?
+            }
+            serde_json::Value::Object(_) => {
+                serde_json::from_value(self.props.get("customStatus")?.clone()).ok()?
+            }
+            _ => return None,
+        };
+        if status.emoji.is_empty() && status.text.is_empty() {
+            return None;
+        }
+        if status.ends_at().is_some_and(|ends| ends <= now) {
+            return None;
+        }
+        Some(status)
+    }
+}
+
+/// `null` read as empty, which is how the server says it has nothing.
+fn null_as_empty<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+/// `2026-12-20T22:59:59Z` (or with a fraction, or an offset) as milliseconds
+/// since the epoch.
+pub fn rfc3339_ms(at: &str) -> Option<Timestamp> {
+    let number =
+        |range: std::ops::Range<usize>| -> Option<i64> { at.get(range)?.parse::<i64>().ok() };
+    let bytes = at.as_bytes();
+    if bytes.len() < 20 || bytes[4] != b'-' || bytes[7] != b'-' || bytes[13] != b':' {
+        return None;
+    }
+    let (year, month, day) = (number(0..4)?, number(5..7)?, number(8..10)?);
+    let (hour, minute, second) = (number(11..13)?, number(14..16)?, number(17..19)?);
+    let mut rest = &at[19..];
+    let mut millis = 0;
+    if let Some(fraction) = rest.strip_prefix('.') {
+        let digits = fraction.bytes().take_while(u8::is_ascii_digit).count();
+        let first: String = fraction[..digits]
+            .chars()
+            .chain("000".chars())
+            .take(3)
+            .collect();
+        millis = first.parse::<i64>().ok()?;
+        rest = &fraction[digits..];
+    }
+    let offset = match rest {
+        "Z" | "z" => 0,
+        _ => {
+            let sign = match rest.as_bytes().first()? {
+                b'+' => 1,
+                b'-' => -1,
+                _ => return None,
+            };
+            let hours = rest.get(1..3)?.parse::<i64>().ok()?;
+            let minutes = rest.get(4..6)?.parse::<i64>().ok()?;
+            sign * (hours * 60 + minutes) * 60
+        }
+    };
+    // Days from the civil calendar (Howard Hinnant's `days_from_civil`).
+    let shifted = if month <= 2 { year - 1 } else { year };
+    let era = shifted.div_euclid(400);
+    let of_era = shifted - era * 400;
+    let of_year = (153 * (month + if month > 2 { -3 } else { 9 }) + 2) / 5 + day - 1;
+    let of_cycle = of_era * 365 + of_era / 4 - of_era / 100 + of_year;
+    let days = era * 146_097 + of_cycle - 719_468;
+    let seconds = days * 86_400 + hour * 3600 + minute * 60 + second - offset;
+    Some(seconds * 1000 + millis)
+}
+
+#[cfg(test)]
+mod custom_status {
+    use super::*;
+
+    fn with(status: &str) -> User {
+        serde_json::from_value(serde_json::json!({
+            "id": "u1",
+            "props": { "customStatus": status },
+        }))
+        .expect("a user")
+    }
+
+    #[test]
+    fn a_time_is_read_as_the_epoch_counts_it() {
+        assert_eq!(rfc3339_ms("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(rfc3339_ms("2026-12-20T22:59:59Z"), Some(1_797_807_599_000));
+        assert_eq!(
+            rfc3339_ms("2026-12-20T23:59:59+01:00"),
+            Some(1_797_807_599_000)
+        );
+        assert_eq!(
+            rfc3339_ms("2026-12-20T22:59:59.250Z"),
+            Some(1_797_807_599_250)
+        );
+        assert_eq!(rfc3339_ms("soon"), None);
+    }
+
+    /// Set until a time: there before it, gone after. Never cleared: always
+    /// there, whatever `expires_at` says.
+    #[test]
+    fn a_status_lasts_until_it_ends() {
+        let holiday = with(
+            r#"{"emoji":"palm_tree","text":"En vacances","duration":"date_and_time","expires_at":"2026-12-20T22:59:59Z"}"#,
+        );
+        let before = rfc3339_ms("2026-12-10T09:00:00Z").unwrap();
+        let after = rfc3339_ms("2026-12-21T09:00:00Z").unwrap();
+        let said = holiday.custom_status(before).expect("set");
+        assert_eq!(
+            (said.emoji.as_str(), said.text.as_str()),
+            ("palm_tree", "En vacances")
+        );
+        assert_eq!(holiday.custom_status(after), None, "ended");
+
+        let forever = with(
+            r#"{"emoji":"house","text":"","duration":"dont_clear","expires_at":"0001-01-01T00:00:00Z"}"#,
+        );
+        assert!(forever.custom_status(after).is_some());
+        // As the server really sends one set to stay: no duration, and Go's
+        // zero time for an end.
+        let cowboy = with(
+            r#"{"emoji":"face_with_cowboy_hat","text":"","duration":"","expires_at":"0001-01-01T00:00:00Z"}"#,
+        );
+        assert!(cowboy.custom_status(after).is_some(), "it never ends");
+        assert_eq!(with("").custom_status(before), None);
+        let nothing: User =
+            serde_json::from_value(serde_json::json!({"id": "u2", "props": null})).unwrap();
+        assert_eq!(nothing.custom_status(before), None);
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]

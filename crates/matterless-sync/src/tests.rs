@@ -10,6 +10,7 @@ fn me() -> User {
     let mut notify_props = HashMap::new();
     notify_props.insert("desktop".into(), "all".into());
     User {
+        props: Default::default(),
         id: "me".into(),
         username: "ada".into(),
         first_name: "Gaetan".into(),

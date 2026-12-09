@@ -117,10 +117,16 @@ impl Tooltip {
     /// the emoji large over its name. Anchored under the emoji rather than
     /// the pointer, so it names the one it is under.
     pub fn follows_emoji(&mut self, emoji: &Emoji) {
+        self.follows_mark(emoji, format!(":{}:", emoji.name));
+    }
+
+    /// The same, saying `says` under the emoji rather than its name: what
+    /// somebody wrote beside the status they set.
+    pub fn follows_mark(&mut self, emoji: &Emoji, says: String) {
         if self.over.as_ref().is_some_and(|(on, _)| *on == emoji.key) {
             return;
         }
-        self.says = format!(":{}:", emoji.name);
+        self.says = says;
         self.picture = emoji.picture.clone();
         self.over = Some((emoji.key.clone(), Instant::now()));
         self.at = (

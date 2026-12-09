@@ -22,6 +22,7 @@ fn harness() -> (SyncEngine, SyncContext) {
     let mut notify_props = HashMap::new();
     notify_props.insert("desktop".to_string(), "all".to_string());
     let me = User {
+        props: Default::default(),
         id: "me".into(),
         username: "ada".into(),
         first_name: "Gaetan".into(),

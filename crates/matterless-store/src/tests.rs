@@ -759,6 +759,7 @@ fn a_channel_on_default_counts_mentions_only_whatever_the_account_says() {
         notify.insert("desktop".to_string(), level.to_string());
         store
             .upsert_users(&[User {
+                props: Default::default(),
                 id: "me".into(),
                 username: "me".into(),
                 first_name: String::new(),
@@ -1141,6 +1142,54 @@ fn a_position_is_kept_and_added_where_it_is_missing() {
     assert_eq!(
         store.users_by_ids(&["u1".to_string()]).unwrap()["u1"].position,
         "Lead Character Artist"
+    );
+}
+
+/// The status somebody set beside their name, kept with them -- and a store
+/// from before there was anywhere to keep it gains the column.
+#[test]
+fn a_status_is_kept_and_added_where_it_is_missing() {
+    let store = store();
+    {
+        let connection = store.connection.lock().unwrap();
+        connection
+            .execute_batch(
+                "ALTER TABLE users DROP COLUMN props;
+                 INSERT INTO users (id, username, first_name, last_name, nickname, email,
+                                    last_picture_update, notify_props, roles, position)
+                 VALUES ('u1', 'ada', 'Ada', 'Lovelace', '', '', 0, '{}', '', '');",
+            )
+            .unwrap();
+        connection
+            .pragma_update(None, "user_version", crate::schema::TARGET_VERSION)
+            .unwrap();
+        crate::schema::prepare(&connection).unwrap();
+    }
+    let mut ada = store
+        .user_by_username("ada")
+        .unwrap()
+        .expect("kept through the upgrade");
+    assert!(
+        ada.props.is_empty(),
+        "a row from before the column has none"
+    );
+
+    ada.props.insert(
+        "customStatus".into(),
+        serde_json::Value::String(
+            r#"{"emoji":"palm_tree","text":"En vacances","duration":"dont_clear"}"#.into(),
+        ),
+    );
+    store.upsert_users(std::slice::from_ref(&ada)).unwrap();
+    let back = store
+        .users_by_ids(&["u1".to_string()])
+        .unwrap()
+        .remove("u1")
+        .expect("ada");
+    let said = back.custom_status(0).expect("her status");
+    assert_eq!(
+        (said.emoji.as_str(), said.text.as_str()),
+        ("palm_tree", "En vacances")
     );
 }
 
@@ -1655,6 +1704,7 @@ mod completion {
 
     fn person(id: &str, username: &str, first: &str, last: &str) -> matterless_core::User {
         matterless_core::User {
+            props: Default::default(),
             id: id.into(),
             username: username.into(),
             first_name: first.into(),
@@ -1804,6 +1854,7 @@ fn a_local_search_honours_from_in_and_dates() {
     store
         .upsert_users(&[
             matterless_core::User {
+                props: Default::default(),
                 id: "amy".into(),
                 username: "amy.smith".into(),
                 first_name: "Amy".into(),
@@ -1816,6 +1867,7 @@ fn a_local_search_honours_from_in_and_dates() {
                 roles: String::new(),
             },
             matterless_core::User {
+                props: Default::default(),
                 id: "bob".into(),
                 username: "bob.jones".into(),
                 first_name: "Bob".into(),

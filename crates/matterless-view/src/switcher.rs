@@ -944,6 +944,7 @@ mod tests {
         let mut switcher = Switcher::new();
         switcher.narrow(&[
             Entry::Channel {
+                custom_status: None,
                 id: "d1".into(),
                 label: "ada".into(),
                 unread: 0,
@@ -955,6 +956,7 @@ mod tests {
                 counterpart_avatar_at: 7,
             },
             Entry::Channel {
+                custom_status: None,
                 id: "c1".into(),
                 label: "dev".into(),
                 unread: 0,
@@ -994,6 +996,7 @@ mod tests {
         use super::*;
         let mut switcher = Switcher::new();
         switcher.narrow(&[Entry::Channel {
+            custom_status: None,
             id: "g1".into(),
             label: "ada, bob, cal".into(),
             unread: 0,
@@ -1064,6 +1067,7 @@ mod tests {
             face: None,
         }];
         switcher.narrow(&[Entry::Channel {
+            custom_status: None,
             id: "near".into(),
             label: "dev".into(),
             unread: 0,
@@ -1163,6 +1167,7 @@ mod tests {
         };
         switcher.offer("", vec![open.clone()]);
         let held = vec![Entry::Channel {
+            custom_status: None,
             id: "mine".into(),
             label: "Mine".into(),
             unread: 0,
@@ -1211,6 +1216,7 @@ mod tests {
         use super::*;
         let mut switcher = Switcher::new();
         let dev = [Entry::Channel {
+            custom_status: None,
             id: "near".into(),
             label: "dev".into(),
             unread: 0,
@@ -1236,6 +1242,7 @@ mod tests {
             .into_iter()
             .enumerate()
             .map(|(at, label)| Entry::Channel {
+                custom_status: None,
                 id: format!("c{at}"),
                 label: label.to_string(),
                 unread: 0,

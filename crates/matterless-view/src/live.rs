@@ -1005,6 +1005,10 @@ async fn run(
 
     // Everybody the window has asked about, asked about again on a beat.
     let mut watched: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    // Everybody asked about again since this window opened. A record kept
+    // from an earlier run has whatever status they had set then -- a holiday
+    // long over, or none for one that began since.
+    let mut refreshed: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut again = tokio::time::interval(STATUSES_AGAIN);
     again.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     // The first beat is immediate, and sign-in has just asked.
@@ -1644,8 +1648,16 @@ async fn run(
                         // every one behind it, and a dot is the one thing on
                         // screen that is out of date the moment it is late.
                         watched.extend(user_ids.iter().cloned());
+                        let stale: Vec<String> = user_ids
+                            .iter()
+                            .filter(|id| refreshed.insert((*id).clone()))
+                            .cloned()
+                            .collect();
                         let (rest, store, wake) = (rest.clone(), Arc::clone(&kept), wake.clone());
                         tokio::spawn(async move {
+                            if !stale.is_empty() {
+                                refresh(&rest, &store, &stale, &wake).await;
+                            }
                             met(&rest, &store, &user_ids, &wake).await;
                             who_is_around(&rest, &user_ids, &wake).await;
                         });
@@ -2320,6 +2332,20 @@ async fn run(
                             // these deltas, so learning the name afterwards is
                             // too late: it had already said the id out loud.
                             learn(&rest, engine.store(), &wrote(engine.store(), &deltas)).await;
+                            // Somebody changed something about themselves --
+                            // their name, their picture, the status beside it.
+                            let changed: Vec<String> = deltas
+                                .iter()
+                                .filter_map(|delta| match delta {
+                                    Delta::UserChanged { user_id } if !user_id.is_empty() => {
+                                        Some(user_id.clone())
+                                    }
+                                    _ => None,
+                                })
+                                .collect();
+                            if !changed.is_empty() {
+                                refresh(&rest, engine.store(), &changed, &wake).await;
+                            }
                             // Following or unfollowing a thread changes which
                             // replies may interrupt, so the set is re-read
                             // rather than left as it was at startup.
@@ -4358,12 +4384,25 @@ async fn met(
     }
 }
 
-/// Fetches and keeps the user records the store is missing, quietly.
-///
-/// Answers whether it learned anything, so a caller can decide whether the
-/// window needs telling. The one that does not is a message arriving: what
-/// reads those names is about to run anyway, and it has to run *after* this
-/// rather than be sent back to do it again.
+/// Fetches people again, whether or not the store has them, and wakes the
+/// window when any came back: what changes about somebody -- the status beside
+/// their name -- is only ever in a fresh copy.
+async fn refresh(
+    rest: &matterless_core::rest::RestClient,
+    store: &Store,
+    user_ids: &[String],
+    wake: &impl Wake,
+) {
+    match rest.users_by_ids(user_ids).await {
+        Ok(people) if !people.is_empty() => match store.upsert_users(&people) {
+            Ok(()) => wake.wake(Update::Met),
+            Err(error) => eprintln!("keeping people: {error}"),
+        },
+        Ok(_) => {}
+        Err(error) => eprintln!("asking about people again: {error}"),
+    }
+}
+
 /// A channel's messages from a few before a quoted one to the end: a run with
 /// no hole between the quote and what is newest.
 async fn around_quoted(rest: &RestClient, channel_id: &str, post_id: &str) -> Vec<PostList> {
@@ -4437,6 +4476,12 @@ async fn keep_previewed(
     learn(rest, engine.store(), &authors).await;
 }
 
+/// Fetches and keeps the user records the store is missing, quietly.
+///
+/// Answers whether it learned anything, so a caller can decide whether the
+/// window needs telling. The one that does not is a message arriving: what
+/// reads those names is about to run anyway, and it has to run *after* this
+/// rather than be sent back to do it again.
 async fn learn(
     rest: &matterless_core::rest::RestClient,
     store: &Store,

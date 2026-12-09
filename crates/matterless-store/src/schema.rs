@@ -282,11 +282,12 @@ DROP TABLE IF EXISTS post_render;
 /// Columns added after their table, checked the same way tables are: a version
 /// number is a claim, and this is the evidence.
 fn missing_columns(connection: &Connection) -> rusqlite::Result<Vec<String>> {
-    const REQUIRED: [(&str, &str); 4] = [
+    const REQUIRED: [(&str, &str); 5] = [
         ("posts", "is_pinned"),
         ("drafts", "files"),
         ("users", "position"),
         ("threads", "participants"),
+        ("users", "props"),
     ];
     let mut absent = Vec::new();
     for (table, column) in REQUIRED {
@@ -456,6 +457,14 @@ const MIGRATION_13: &str = "
 ALTER TABLE users ADD COLUMN position TEXT NOT NULL DEFAULT '';
 ";
 
+/// Whatever else the server keeps about somebody, as JSON: the status they set
+/// beside their name lives there.
+///
+/// On the column, not the version, for the reason migration 7 gives.
+const MIGRATION_17: &str = "
+ALTER TABLE users ADD COLUMN props TEXT NOT NULL DEFAULT '{}';
+";
+
 /// What this install has been told to do, as opposed to what the server says.
 ///
 /// Apart from `preferences`, which holds the reader's settings on the server
@@ -556,6 +565,9 @@ fn migrate(connection: &Connection) -> rusqlite::Result<()> {
     }
     if version < 16 {
         connection.execute_batch(MIGRATION_16)?;
+    }
+    if absent_columns.iter().any(|name| name == "users.props") {
+        connection.execute_batch(MIGRATION_17)?;
     }
     connection.pragma_update(None, "user_version", TARGET_VERSION)?;
     tracing::info!(from = version, to = TARGET_VERSION, "store migrated");
