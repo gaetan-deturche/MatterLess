@@ -837,6 +837,12 @@ impl RestClient {
             .await
     }
 
+    /// A channel by its id, which is what a quoted message carries. Answers
+    /// for a public channel the reader is not in.
+    pub async fn channel(&self, channel_id: &str) -> Result<Channel> {
+        self.get(&format!("/channels/{channel_id}")).await
+    }
+
     /// Joins a channel, by adding this reader to its members.
     pub async fn join_channel(&self, channel_id: &str, user_id: &str) -> Result<serde_json::Value> {
         #[derive(Serialize)]

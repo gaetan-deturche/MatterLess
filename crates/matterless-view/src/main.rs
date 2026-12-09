@@ -1981,12 +1981,21 @@ impl App {
                 self.sidebar.selected = Some(channel_id.clone());
                 self.open_channel(&channel_id);
             }
-            Update::Preview { channel } => {
+            Update::Preview { channel, post_id } => {
                 let id = channel.id.clone();
                 println!("looking at {} before joining it", channel.name);
                 self.preview = Some(*channel);
                 self.sidebar.selected = Some(id.clone());
                 self.open_channel(&id);
+                if let Some(post_id) = post_id {
+                    self.press(
+                        matterless_layout::row::Press::Post {
+                            channel_id: id,
+                            post_id,
+                        },
+                        None,
+                    );
+                }
             }
             Update::NoPreview { href } => {
                 matterless_view::open::link(&href);
@@ -2774,6 +2783,33 @@ impl App {
                             && self.threads == matterless_core::model::ThreadMode::Collapsed
                     });
                 let target = root.clone().unwrap_or_else(|| post_id.clone());
+                // Quoted from a channel the reader is not in: looked at first,
+                // as a link to one is, and gone to once it is here.
+                let held = self
+                    .preview
+                    .as_ref()
+                    .is_some_and(|channel| channel.id == channel_id)
+                    || self
+                        .store
+                        .as_ref()
+                        .and_then(|store| store.channel(&channel_id).ok().flatten())
+                        .is_some();
+                if !held {
+                    match self.link.as_ref() {
+                        Some(link) => {
+                            link.send(matterless_view::live::Ask::PreviewChannel {
+                                channel_id,
+                                href: format!(
+                                    "{}/_redirect/pl/{post_id}",
+                                    self.server.trim_end_matches('/')
+                                ),
+                                post_id: Some(post_id),
+                            });
+                        }
+                        None => println!("{channel_id} is not a channel this store holds"),
+                    }
+                    return;
+                }
                 if self.sidebar.selected.as_deref() != Some(channel_id.as_str()) {
                     self.sidebar.selected = Some(channel_id.clone());
                     self.open_channel(&channel_id);
@@ -12625,6 +12661,96 @@ mod tests {
         assert_eq!(picked, &everybody[1..], "everybody but the reader");
     }
 
+    /// A message quoted from a channel the reader is not in goes to that
+    /// channel, looked at before joining it, and to the message. Pressed, the
+    /// card opened the channel by an id this store had never met, and the
+    /// reader landed on an empty page.
+    #[test]
+    fn a_card_quoting_a_channel_the_reader_is_not_in_goes_to_the_message() {
+        use super::UiEvent;
+        use matterless_view::live::{Ask, Update};
+        let store = matterless_store::Store::open_in_memory().expect("a store");
+        let channel = |id: &str| -> matterless_core::model::Channel {
+            serde_json::from_value(serde_json::json!({
+                "id": id, "team_id": "t1", "type": "O", "name": id,
+                "display_name": id, "total_msg_count": 0, "total_msg_count_root": 0,
+                "last_post_at": 0, "delete_at": 0
+            }))
+            .expect("a channel")
+        };
+        store.upsert_channels(&[channel("c1")]).expect("stored");
+        let quoted = serde_json::json!({
+            "id": "q1", "channel_id": "x9", "user_id": "u1", "root_id": "",
+            "create_at": 500, "update_at": 500, "message": "the crash"
+        });
+        let sharing: matterless_core::model::Post = serde_json::from_value(serde_json::json!({
+            "id": "p1", "channel_id": "c1", "user_id": "u1", "root_id": "",
+            "create_at": 1000, "update_at": 1000, "message": "look",
+            "metadata": { "embeds": [{
+                "type": "permalink", "url": "",
+                "data": { "post": quoted, "channel_type": "O", "channel_display_name": "Sentry" }
+            }]}
+        }))
+        .expect("a post");
+        store.upsert_posts(&[sharing]).expect("stored");
+        let store = std::sync::Arc::new(store);
+        let mut app = App::over(
+            Some(store.clone()),
+            "me".to_string(),
+            Some("c1".to_string()),
+        );
+        app.relayout();
+        let (link, mut asked) = matterless_view::live::unconnected();
+        app.link = Some(link);
+
+        let card = app
+            .targets()
+            .into_iter()
+            .find(|placed| placed.name.ends_with("/preview/0"))
+            .expect("the quoted card")
+            .rect;
+        app.point_at(card.x + 10.0, card.y + card.height / 2.0);
+        for event in [UiEvent::PointerPressed, UiEvent::PointerReleased] {
+            let boxes = app.targets();
+            app.input.apply(event, &boxes);
+            // As the window's handler does with a press in the conversation.
+            let within = app.stream_rect();
+            let chose = app.stream.react(&app.input, &boxes, within);
+            app.acted(chose);
+        }
+        match asked.try_recv() {
+            Ok(Ask::PreviewChannel {
+                channel_id,
+                post_id,
+                ..
+            }) => {
+                assert_eq!(channel_id, "x9");
+                assert_eq!(post_id.as_deref(), Some("q1"));
+            }
+            other => panic!("the quoted message's channel was not asked for: {other:?}"),
+        }
+        assert_eq!(
+            app.sidebar.selected.as_deref(),
+            Some("c1"),
+            "left for a channel not here yet"
+        );
+
+        // What the server answers with: the quote, kept, and the channel.
+        let quoted: matterless_core::model::Post =
+            serde_json::from_value(quoted).expect("the quote");
+        store.upsert_posts(&[quoted]).expect("stored");
+        app.apply(Update::Preview {
+            channel: Box::new(channel("x9")),
+            post_id: Some("q1".to_string()),
+        });
+        assert_eq!(app.sidebar.selected.as_deref(), Some("x9"));
+        assert!(app.previewing().is_some(), "not looked at before joining");
+        let within = app.stream_rect();
+        assert!(
+            app.stream.row_rect("q1", within).is_some(),
+            "the quoted message is not in the channel opened"
+        );
+    }
     fn typed(app: &mut App, text: &str) {
         app.input
             .apply(super::UiEvent::Typed(text.to_string()), &[]);

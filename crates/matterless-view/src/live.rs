@@ -154,6 +154,8 @@ pub enum Update {
     /// to be read before joining it.
     Preview {
         channel: Box<matterless_core::model::Channel>,
+        /// The message to go to once it is open, when a quoted one led here.
+        post_id: Option<String>,
     },
     /// A link to a channel the server would not show: private, or gone. The
     /// browser is all that is left.
@@ -395,6 +397,16 @@ pub enum Ask {
     Preview {
         team: String,
         name: String,
+        href: String,
+    },
+    /// A channel the reader is not in, by its id: found, with its recent
+    /// messages -- or, for a message quoted from it, those from just before
+    /// that one to the end -- without joining it.
+    PreviewChannel {
+        channel_id: String,
+        post_id: Option<String>,
+        /// Where the browser goes if the server will not show it; nowhere
+        /// when empty.
         href: String,
     },
     /// Find or create the conversation with one person, then open it.
@@ -1461,33 +1473,20 @@ async fn run(
                             Ok(channel) => {
                                 match rest.posts(&channel.id, RECENT).await {
                                     Ok(list) => {
-                                        let quiet = SyncContext::new(
-                                            context.me.clone(),
-                                            ThreadMode::Collapsed,
-                                        );
-                                        if let Err(error) = engine.apply_post_list(
+                                        keep_previewed(
+                                            &rest,
+                                            &engine,
+                                            &context,
                                             &channel.id,
-                                            &list,
-                                            Arrival::Backfill,
-                                            &quiet,
-                                            0,
-                                        ) {
-                                            eprintln!("keeping {name}'s messages: {error}");
-                                        }
-                                        let mut authors: Vec<String> = list
-                                            .posts
-                                            .values()
-                                            .map(|post| post.user_id.clone())
-                                            .filter(|id| !id.is_empty())
-                                            .collect();
-                                        authors.sort();
-                                        authors.dedup();
-                                        learn(&rest, engine.store(), &authors).await;
+                                            &[list],
+                                        )
+                                        .await;
                                     }
                                     Err(error) => eprintln!("reading {name}: {error}"),
                                 }
                                 wake.wake(Update::Preview {
                                     channel: Box::new(channel),
+                                    post_id: None,
                                 });
                             }
                             Err(error) => {
@@ -1496,6 +1495,33 @@ async fn run(
                             }
                         }
                     }
+                    Ask::PreviewChannel {
+                        channel_id,
+                        post_id,
+                        href,
+                    } => match rest.channel(&channel_id).await {
+                        Ok(channel) => {
+                            let lists = match &post_id {
+                                Some(post_id) => around_quoted(&rest, &channel_id, post_id).await,
+                                None => match rest.posts(&channel_id, RECENT).await {
+                                    Ok(list) => vec![list],
+                                    Err(error) => {
+                                        eprintln!("reading {channel_id}: {error}");
+                                        Vec::new()
+                                    }
+                                },
+                            };
+                            keep_previewed(&rest, &engine, &context, &channel_id, &lists).await;
+                            wake.wake(Update::Preview {
+                                channel: Box::new(channel),
+                                post_id,
+                            });
+                        }
+                        Err(error) => {
+                            eprintln!("finding channel {channel_id}: {error}");
+                            wake.wake(Update::NoPreview { href });
+                        }
+                    },
                     Ask::Join { channel_id } => {
                         match rest.join_channel(&channel_id, &me_id).await {
                             Ok(_) => {
@@ -4335,6 +4361,79 @@ async fn met(
 /// window needs telling. The one that does not is a message arriving: what
 /// reads those names is about to run anyway, and it has to run *after* this
 /// rather than be sent back to do it again.
+/// A channel's messages from a few before a quoted one to the end: a run with
+/// no hole between the quote and what is newest.
+async fn around_quoted(rest: &RestClient, channel_id: &str, post_id: &str) -> Vec<PostList> {
+    // Enough for any quote worth following; past that the run stops short of
+    // the end, and the newest messages are not shown.
+    const PAGES: usize = 10;
+    let mut lists = Vec::new();
+    match rest.posts_before(channel_id, post_id, 20).await {
+        Ok(list) => lists.push(list),
+        Err(error) => eprintln!("reading before {post_id}: {error}"),
+    }
+    match rest.post(post_id).await {
+        Ok(post) => {
+            lists.push(PostList {
+                order: vec![post.id.clone()],
+                posts: std::iter::once((post.id.clone(), post)).collect(),
+                next_post_id: String::new(),
+                prev_post_id: String::new(),
+                has_next: false,
+            });
+        }
+        Err(error) => eprintln!("reading {post_id}: {error}"),
+    }
+    let mut after = post_id.to_string();
+    for _ in 0..PAGES {
+        match rest.posts_after(channel_id, &after, RECENT).await {
+            Ok(list) if !list.order.is_empty() => {
+                if let Some(newest) = list.posts.values().max_by_key(|post| post.create_at) {
+                    after.clone_from(&newest.id);
+                }
+                let full = list.order.len() >= RECENT as usize;
+                lists.push(list);
+                if !full {
+                    break;
+                }
+            }
+            Ok(_) => break,
+            Err(error) => {
+                eprintln!("reading after {after}: {error}");
+                break;
+            }
+        }
+    }
+    lists
+}
+
+/// Keeps a channel's messages for reading before it is joined, and learns
+/// who wrote them.
+async fn keep_previewed(
+    rest: &RestClient,
+    engine: &SyncEngine,
+    context: &SyncContext,
+    channel_id: &str,
+    lists: &[PostList],
+) {
+    let quiet = SyncContext::new(context.me.clone(), ThreadMode::Collapsed);
+    let mut authors: Vec<String> = Vec::new();
+    for list in lists {
+        if let Err(error) = engine.apply_post_list(channel_id, list, Arrival::Backfill, &quiet, 0) {
+            eprintln!("keeping {channel_id}'s messages: {error}");
+        }
+        authors.extend(
+            list.posts
+                .values()
+                .map(|post| post.user_id.clone())
+                .filter(|id| !id.is_empty()),
+        );
+    }
+    authors.sort();
+    authors.dedup();
+    learn(rest, engine.store(), &authors).await;
+}
+
 async fn learn(
     rest: &matterless_core::rest::RestClient,
     store: &Store,
