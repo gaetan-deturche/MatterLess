@@ -1367,6 +1367,11 @@ impl App {
     /// the conversation is the only thing on screen in that case.
     fn stream_rect(&self) -> Rect {
         let within = header::below(self.channel_rect());
+        // A channel being looked at ends above the bar offering to join it.
+        if self.previewing().is_some() {
+            let bar = self.join_strip();
+            return Rect::new(within.x, within.y, within.width, bar.y - within.y);
+        }
         match self.can_write() {
             true => self.composer.above(within),
             false => within,
@@ -1394,6 +1399,15 @@ impl App {
     /// The strip the composer sits in, at the foot of the channel's column.
     fn composer_rect(&self) -> Rect {
         self.composer.strip(header::below(self.channel_rect()))
+    }
+
+    /// The strip the bar offering to join a channel sits in, in place of the
+    /// composer's: as tall as its button and a gap either side, which the
+    /// composer's, kept for a box of several lines, is three times.
+    fn join_strip(&self) -> Rect {
+        let within = header::below(self.channel_rect());
+        let height = (JOIN_HEIGHT + JOIN_GAP * 2.0).min(within.height);
+        Rect::new(within.x, within.bottom() - height, within.width, height)
     }
 
     /// Everything in the thread pane below its header: the replies and the box
@@ -3004,7 +3018,7 @@ impl App {
             self.join_bar = None;
             return;
         }
-        let strip = self.composer_rect();
+        let strip = self.join_strip();
         let row = Rect::new(
             strip.x,
             strip.y + (strip.height - JOIN_HEIGHT) / 2.0,
@@ -9882,13 +9896,15 @@ impl App {
             "the editor is open and no row has made room for it"
         );
         let stream = self.stream_rect();
-        // With nowhere to write, the conversation has the column down to the
-        // bottom edge. Room kept for a box that is not drawn is a band of bare
-        // ground under the last message, and on the window this guards -- no
-        // store, so the sample and nothing else -- that band is most of what
-        // there is to look at.
+        // With nowhere to write and nothing to join, the conversation has the
+        // column down to the bottom edge. Room kept for a box that is not
+        // drawn is a band of bare ground under the last message, and on the
+        // window this guards -- no store, so the sample and nothing else --
+        // that band is most of what there is to look at.
         debug_assert!(
-            self.can_write() || (stream.bottom() - self.channel_rect().bottom()).abs() < 0.5,
+            self.can_write()
+                || self.previewing().is_some()
+                || (stream.bottom() - self.channel_rect().bottom()).abs() < 0.5,
             "no message box, and the conversation still stops short of the bottom"
         );
 
@@ -10113,8 +10129,18 @@ impl App {
             self.composer.draw(&mut canvas, within, focused);
             self.composer.draw_over(&mut canvas, &self.input, within);
         } else if let (Some(channel), Some(bar)) = (self.previewing(), self.join_bar.clone()) {
-            let strip = self.composer_rect();
+            let strip = self.join_strip();
             scene.clip_to(strip.x, strip.y, strip.width, strip.height);
+            // Its own ground, a step up from the conversation's, and the
+            // hairline a raised panel needs to read as one on the dark palette.
+            scene.fill(
+                strip.x,
+                strip.y,
+                strip.width,
+                strip.height,
+                self.palette.surface,
+            );
+            scene.fill(strip.x, strip.y, strip.width, 1.0, self.palette.rule);
             let said = format!("You are viewing ~{}", channel.display_name);
             let row = bar.rect("join").unwrap_or(strip);
             let glyphs = self.painter.run(
@@ -12185,6 +12211,7 @@ const SETTLE: std::time::Duration = std::time::Duration::from_millis(120);
 const JOIN_BAR: &str = "join-bar";
 const JOIN_HEIGHT: f32 = 30.0;
 const JOIN_PAD: f32 = 16.0;
+const JOIN_GAP: f32 = 10.0;
 
 /// How long to wait before opening Direct3D again when a driver reset is
 /// still under way.
@@ -12750,6 +12777,87 @@ mod tests {
             app.stream.row_rect("q1", within).is_some(),
             "the quoted message is not in the channel opened"
         );
+    }
+
+    /// A channel looked at before joining keeps its messages above the bar
+    /// offering to join it: they ran on under it, a day's line struck through
+    /// "You are viewing" and a message showing below the button.
+    #[test]
+    fn a_previewed_channel_ends_above_its_join_bar() {
+        use matterless_view::live::Update;
+        let store = matterless_store::Store::open_in_memory().expect("a store");
+        let channel = |id: &str| -> matterless_core::model::Channel {
+            serde_json::from_value(serde_json::json!({
+                "id": id, "team_id": "t1", "type": "O", "name": id,
+                "display_name": id, "total_msg_count": 0, "total_msg_count_root": 0,
+                "last_post_at": 0, "delete_at": 0
+            }))
+            .expect("a channel")
+        };
+        store.upsert_channels(&[channel("c1")]).expect("stored");
+        let said = |id: String, channel: &str, at: i64| -> matterless_core::model::Post {
+            serde_json::from_value(serde_json::json!({
+                "id": id, "channel_id": channel, "user_id": "u1", "root_id": "",
+                "create_at": at, "update_at": at, "message": "something said"
+            }))
+            .expect("a post")
+        };
+        let posts: Vec<matterless_core::model::Post> = std::iter::once(said("p1".into(), "c1", 1))
+            .chain((0..60).map(|at| said(format!("x{at}"), "x9", 1000 + at)))
+            .collect();
+        store.upsert_posts(&posts).expect("stored");
+        let mut app = App::over(
+            Some(std::sync::Arc::new(store)),
+            "me".to_string(),
+            Some("c1".to_string()),
+        );
+        app.relayout();
+
+        app.apply(Update::Preview {
+            channel: Box::new(channel("x9")),
+            post_id: None,
+        });
+        assert!(app.previewing().is_some());
+        let bar = app
+            .targets()
+            .into_iter()
+            .find(|placed| placed.name.ends_with("join"))
+            .expect("the join button")
+            .rect;
+        let stream = app.stream_rect();
+        assert!(
+            stream.y + stream.height <= app.join_strip().y,
+            "the messages run to {} and the bar's strip starts at {}",
+            stream.y + stream.height,
+            app.join_strip().y
+        );
+        assert!(
+            stream.y + stream.height <= bar.y,
+            "the messages run under the button"
+        );
+        // Only as tall as its button and a gap either side, the button that
+        // gap off the bottom: it had the composer's strip, three times that.
+        let strip = app.join_strip();
+        assert_eq!(strip.height, super::JOIN_HEIGHT + super::JOIN_GAP * 2.0);
+        assert!(
+            ((strip.bottom() - bar.bottom()) - (bar.y - strip.y)).abs() < 1.0,
+            "the button is {} off the bottom and {} off the top",
+            strip.bottom() - bar.bottom(),
+            bar.y - strip.y
+        );
+        // And a frame of it can be drawn: the window's own checks run there.
+        // Its strip has a ground of its own, set off from the conversation.
+        let scene = app.scene();
+        let grounded = scene
+            .layers
+            .iter()
+            .flat_map(|layer| layer.pieces.iter())
+            .any(|piece| {
+                matches!(piece, matterless_paint::Piece::Fill { x, y, width, height, colour, .. }
+                    if (*x, *y, *width, *height) == (strip.x, strip.y, strip.width, strip.height)
+                        && *colour != app.palette.ground)
+            });
+        assert!(grounded, "the join bar has no ground of its own");
     }
     fn typed(app: &mut App, text: &str) {
         app.input
