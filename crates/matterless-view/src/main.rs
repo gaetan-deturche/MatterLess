@@ -2047,7 +2047,11 @@ impl App {
                 }
             }
             Update::NoPreview { href } => {
-                matterless_view::open::link(&href);
+                if href.is_empty() {
+                    eprintln!("the server would not show that channel");
+                } else {
+                    matterless_view::open::link(&href);
+                }
             }
             Update::Poll => {
                 let open = self.sidebar.selected.clone().unwrap_or_default();
@@ -8900,12 +8904,23 @@ impl App {
                         self.sidebar.selected = Some(reached.id.clone());
                         self.open_channel(&reached.id);
                     }
-                    // Both need the server before there is anything to open,
-                    // so the window hears back rather than guessing an id.
-                    (Asking::Jump | Asking::Join(_), Reach::Join) => {
+                    // Needs the server before there is anything to open, so
+                    // the window hears back rather than guessing an id.
+                    (Asking::Jump, Reach::Join) => {
                         if let Some(link) = self.link.as_ref() {
                             link.send(matterless_view::live::Ask::Join {
                                 channel_id: reached.id,
+                            });
+                        }
+                    }
+                    // Browsing a team's channels shows one before joining it,
+                    // as the official client does: its bar joins.
+                    (Asking::Join(_), Reach::Join) => {
+                        if let Some(link) = self.link.as_ref() {
+                            link.send(matterless_view::live::Ask::PreviewChannel {
+                                channel_id: reached.id,
+                                post_id: None,
+                                href: String::new(),
                             });
                         }
                     }
@@ -12648,6 +12663,27 @@ mod tests {
             }],
         });
         assert_eq!(rows(&app), 1, "the server's answer was not listed");
+
+        // Pressed, a channel is shown before it is joined, as the official
+        // client's browser of channels does: the join is the bar's to make.
+        let row = find(&app, "switcher/row/0").expect("the listed channel");
+        app.point_at(row.x + row.width / 2.0, row.y + row.height / 2.0);
+        for event in [UiEvent::PointerPressed, UiEvent::PointerReleased] {
+            let boxes = app.targets();
+            app.input.apply(event, &boxes);
+            app.react();
+        }
+        match asked.try_recv() {
+            Ok(Ask::PreviewChannel {
+                channel_id,
+                post_id,
+                ..
+            }) => {
+                assert_eq!(channel_id, "open");
+                assert_eq!(post_id, None);
+            }
+            other => panic!("the channel was not shown before joining: {other:?}"),
+        }
     }
 
     /// A group shows who is in it and lets somebody be added: Add asks who is
