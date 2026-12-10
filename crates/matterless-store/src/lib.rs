@@ -1285,6 +1285,21 @@ impl Store {
         Ok(())
     }
 
+    /// Records the server's whole list of custom emoji, as `(name, id)`.
+    pub fn remember_all_emoji(&self, emoji: &[(String, String)]) -> Result<()> {
+        let mut connection = self.lock();
+        let transaction = connection.transaction()?;
+        for (name, emoji_id) in emoji {
+            transaction.execute(
+                "INSERT INTO custom_emoji (name, emoji_id) VALUES (?1, ?2)
+                 ON CONFLICT(name) DO UPDATE SET emoji_id = excluded.emoji_id",
+                params![name, emoji_id],
+            )?;
+        }
+        transaction.commit()?;
+        Ok(())
+    }
+
     // ----------------------------------------------------------- reactions
 
     /// Records a reaction against a post.

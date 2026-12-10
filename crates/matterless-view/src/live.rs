@@ -993,6 +993,10 @@ async fn run(
     // own and has to read or write the store while the loop does something
     // else.
     let kept = Arc::clone(&store);
+    {
+        let (rest, kept, wake) = (rest.clone(), Arc::clone(&kept), wake.clone());
+        tokio::spawn(async move { learn_every_emoji(&rest, &kept, &wake).await });
+    }
     let engine = SyncEngine::new(store);
     let mut context = reader_context(me, engine.store());
     println!(
@@ -3617,6 +3621,40 @@ async fn members_of(rest: &RestClient, store: &Store, channel_id: &str, wake: &i
 }
 
 /// Asks the server who of these is around, and tells the window.
+/// Every custom emoji the server has, for the picker to offer. Learned one
+/// name at a time from messages, it could only offer the ones somebody had
+/// already used.
+async fn learn_every_emoji(rest: &RestClient, store: &Store, wake: &impl Wake) {
+    // The most the server gives in one page.
+    const PAGE: u32 = 200;
+    let mut every: Vec<(String, String)> = Vec::new();
+    for page in 0.. {
+        match rest.custom_emoji_page(page, PAGE).await {
+            Ok(found) => {
+                let last = found.len() < PAGE as usize;
+                every.extend(found.into_iter().map(|emoji| (emoji.name, emoji.id)));
+                if last {
+                    break;
+                }
+            }
+            Err(error) => {
+                eprintln!("listing the custom emoji: {error}");
+                break;
+            }
+        }
+    }
+    if every.is_empty() {
+        return;
+    }
+    match store.remember_all_emoji(&every) {
+        Ok(()) => {
+            println!("{} custom emoji on the server", every.len());
+            wake.wake(Update::Changed(vec![Delta::CustomEmojiChanged]));
+        }
+        Err(error) => eprintln!("keeping the custom emoji: {error}"),
+    }
+}
+
 async fn who_is_around(rest: &RestClient, user_ids: &[String], wake: &impl Wake) {
     match rest.statuses_by_ids(user_ids).await {
         Ok(found) => {

@@ -103,6 +103,9 @@ fn standard(name: &str) -> Option<Choice> {
     })
 }
 
+/// The most of the team's own emoji the picker offers in their group.
+const ALL_CUSTOM: u32 = 5000;
+
 /// What a group's tab shows: its representative, or its first if that name is
 /// not one the table can draw.
 fn mark_of(group: &str, names: &[&str]) -> Choice {
@@ -389,21 +392,13 @@ impl Picker {
         let room = COLUMNS * DEEP;
 
         let mut found: Vec<Choice> = Vec::new();
-        // Custom first: they are this team's own and the ones a reader is most
-        // often reaching for by name.
-        //
-        // A row of them with nothing typed, though, and the whole set once
-        // something is. This team has hundreds, and unbounded they filled
-        // every row the grid shows -- so the standard emoji began somewhere
-        // below the fourth screenful and the categories could not be seen at
-        // all. A row keeps them to hand without burying what follows.
-        let theirs = match typed.is_empty() {
-            true => COLUMNS,
-            false => room,
-        };
-        if let Some(store) = store {
+        // Searched for, custom first: they are this team's own and the ones a
+        // reader is most often reaching for by name. With nothing typed they
+        // are a group of their own at the end, where the official client keeps
+        // them, rather than a row in front of the faces.
+        if let Some(store) = store.filter(|_| !typed.is_empty()) {
             for (name, id) in store
-                .custom_emoji_matching(&typed, theirs as u32)
+                .custom_emoji_matching(&typed, room as u32)
                 .unwrap_or_default()
             {
                 found.push(Choice {
@@ -435,6 +430,27 @@ impl Picker {
                         tabs.push((from, mark_of(group, names)));
                     }
                 }
+                // And all of the team's own, last and under a tab of their
+                // own, where the official client keeps them.
+                let mut every = store
+                    .and_then(|store| store.custom_emoji_matching("", ALL_CUSTOM).ok())
+                    .unwrap_or_default();
+                every.sort();
+                if let Some((name, id)) = every.first() {
+                    tabs.push((
+                        found.len(),
+                        Choice {
+                            name: name.clone(),
+                            unicode: None,
+                            id: Some(id.clone()),
+                        },
+                    ));
+                }
+                found.extend(every.into_iter().map(|(name, id)| Choice {
+                    name,
+                    unicode: None,
+                    id: Some(id),
+                }));
             }
             // A search has one order, by how well each matched, and is cut to
             // what can be walked. Groups over the top of that would be
@@ -589,10 +605,30 @@ impl Picker {
             } else if tabbed().under(input, &which.to_string()) {
                 scene.fill(rect.x, rect.y, rect.width, rect.height, palette.hover);
             }
-            let Some(face) = mark.unicode.as_ref() else {
-                continue;
-            };
-            matterless_widgets::centred(scene, painter, fonts, palette, face, *rect, mark_run());
+            match (&mark.unicode, &mark.id) {
+                (Some(face), _) => matterless_widgets::centred(
+                    scene,
+                    painter,
+                    fonts,
+                    palette,
+                    face,
+                    *rect,
+                    mark_run(),
+                ),
+                // The team's own group, marked by its first picture.
+                (None, Some(id)) => {
+                    let side = 18.0;
+                    scene.extend([matterless_paint::Piece::Image {
+                        x: rect.x + (rect.width - side) / 2.0,
+                        y: rect.y + (rect.height - side) / 2.0,
+                        width: side,
+                        height: side,
+                        key: crate::stream::emoji_key(id),
+                        radius: 0.0,
+                    }]);
+                }
+                (None, None) => {}
+            }
         }
         // A hairline under them, so the row reads as a header on the grid
         // rather than as a first row of it.
@@ -669,6 +705,7 @@ impl Picker {
     pub fn wants(&self) -> Vec<(String, u32, u32)> {
         self.found
             .iter()
+            .chain(self.tabs.iter().map(|(_, mark)| mark))
             .filter_map(|choice| choice.id.as_ref())
             .map(|id| (crate::stream::emoji_key(id), 32, 32))
             .collect()
@@ -679,6 +716,44 @@ impl Picker {
 mod tests {
     use super::*;
     use matterless_ui::input::Event;
+
+    /// Every custom emoji the server has, as a group of its own with a tab,
+    /// last. With nothing typed only one row of them was offered, so the rest
+    /// could only be found by name.
+    #[test]
+    fn every_custom_emoji_is_a_group_of_its_own() {
+        let store = matterless_store::Store::open_in_memory().expect("a store");
+        let theirs: Vec<(String, String)> = (0..COLUMNS * 3)
+            .map(|at| (format!("ours{at:02}"), format!("id{at:02}")))
+            .collect();
+        store.remember_all_emoji(&theirs).expect("stored");
+        let mut picker = Picker::new();
+        picker.for_post = Some("p1".into());
+        picker.ask(Some(&store));
+
+        let (from, mark) = picker.tabs.last().expect("no tabs");
+        assert_eq!(
+            mark.id.as_deref(),
+            Some("id00"),
+            "the last tab is not theirs"
+        );
+        let group: Vec<&str> = picker.found[*from..]
+            .iter()
+            .map(|one| one.name.as_str())
+            .collect();
+        let names: Vec<&str> = theirs.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(group, names);
+        assert!(
+            picker.found[..*from].iter().all(|one| one.id.is_none()),
+            "some of theirs are still in front of the faces"
+        );
+        assert!(
+            picker
+                .wants()
+                .iter()
+                .any(|(key, _, _)| key.ends_with("id00"))
+        );
+    }
 
     /// Something to press before a word is typed, or the picker opens blank
     /// and looks broken.
