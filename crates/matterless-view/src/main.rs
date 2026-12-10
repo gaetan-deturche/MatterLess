@@ -2812,7 +2812,34 @@ impl App {
                         self.sidebar.selected = Some(channel.id.clone());
                         self.open_channel(&channel.id);
                     }
-                    None => println!("no channel called {name} in the local store"),
+                    // Not one of the reader's: found on the server, in the
+                    // team of the conversation it was named in, and shown to
+                    // be read first -- as a link to it is.
+                    None => {
+                        let team = self.store.as_ref().and_then(|store| {
+                            let here = self
+                                .writing_to
+                                .as_deref()
+                                .and_then(|id| store.channel(id).ok().flatten())
+                                .map(|channel| channel.team_id)
+                                .filter(|team| !team.is_empty())
+                                .or_else(|| self.team.clone());
+                            match here {
+                                Some(team) => store.team_name(&team).ok().flatten(),
+                                None => store.any_team_name().ok().flatten(),
+                            }
+                        });
+                        match (team, self.link.as_ref()) {
+                            (Some(team), Some(link)) => {
+                                link.send(matterless_view::live::Ask::Preview {
+                                    team,
+                                    name,
+                                    href: String::new(),
+                                });
+                            }
+                            _ => println!("no channel called {name} to look for"),
+                        }
+                    }
                 }
             }
             Press::Person(username) => self.show_profile(&username, at),
@@ -13275,6 +13302,50 @@ mod tests {
         app.input.settle();
         app.point_at(x + 121.0, y);
         assert!(strip(&mut app), "the strip did not come back");
+    }
+
+    /// A link to a channel the reader is not in finds it on the server, in
+    /// the team of the conversation it was named in. Pressing one did nothing:
+    /// only the channels already in the store could be opened.
+    #[test]
+    fn a_channel_named_that_the_reader_is_not_in_is_looked_for() {
+        use matterless_view::live::Ask;
+        let store = matterless_store::Store::open_in_memory().expect("a store");
+        let team: matterless_core::model::Team = serde_json::from_value(serde_json::json!({
+            "id": "t1", "name": "curiosity", "display_name": "Curiosity"
+        }))
+        .expect("a team");
+        store.upsert_teams(&[team]).expect("stored");
+        let channel: matterless_core::model::Channel = serde_json::from_value(serde_json::json!({
+            "id": "c2", "team_id": "t1", "type": "O", "name": "dev",
+            "display_name": "dev", "total_msg_count": 0, "total_msg_count_root": 0,
+            "last_post_at": 0, "delete_at": 0
+        }))
+        .expect("a channel");
+        store.upsert_channels(&[channel]).expect("stored");
+        let mut app = App::over(
+            Some(std::sync::Arc::new(store)),
+            "me".to_string(),
+            Some("c2".to_string()),
+        );
+        app.relayout();
+        let (link, mut asked) = matterless_view::live::unconnected();
+        app.link = Some(link);
+
+        app.press(
+            matterless_layout::row::Press::Channel("maps".to_string()),
+            None,
+        );
+        loop {
+            match asked.try_recv() {
+                Ok(Ask::Preview { team, name, .. }) => {
+                    assert_eq!((team.as_str(), name.as_str()), ("curiosity", "maps"));
+                    break;
+                }
+                Ok(_) => continue,
+                Err(error) => panic!("nothing was looked for: {error:?}"),
+            }
+        }
     }
 
     fn typed(app: &mut App, text: &str) {
