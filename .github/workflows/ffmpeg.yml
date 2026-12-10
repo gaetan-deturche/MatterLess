@@ -21,10 +21,10 @@ jobs:
   build:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - id: cache
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: out/ffmpeg
           key: ffmpeg-${{ hashFiles('tools/build-ffmpeg.sh') }}
@@ -54,12 +54,12 @@ jobs:
           ffmpeg -loglevel error $picture -c:v mpeg2video -c:a mp2 mpeg2.mpg
           ls -l
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: ffmpeg
           path: out/ffmpeg
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: clips
           path: out/clips
@@ -68,7 +68,7 @@ jobs:
     needs: build
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - uses: dtolnay/rust-toolchain@stable
 
@@ -76,12 +76,12 @@ jobs:
         with:
           shared-key: matterless-windows
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: ffmpeg
           path: third_party/ffmpeg
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: clips
           path: clips

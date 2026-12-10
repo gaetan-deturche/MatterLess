@@ -41,7 +41,7 @@ jobs:
       # The whole history, because the change list is built from it: a shallow
       # clone has neither the tag's own message nor the commits since the last
       # one.
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
@@ -94,7 +94,7 @@ jobs:
 
       # The video player's ffmpeg, installed beside the app. Its source goes
       # up with the release.
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: ffmpeg
           path: third_party/ffmpeg
