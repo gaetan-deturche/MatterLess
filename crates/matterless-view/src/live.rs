@@ -2675,6 +2675,56 @@ mod tests {
         bytes
     }
 
+    /// A WebP made to move moves, as a GIF does. Some of this team's moving
+    /// emoji are one, and they were drawn as their first frame.
+    #[test]
+    fn a_moving_webp_moves() {
+        // Four pixels square, red then blue (Claude/make_webp_fixture.py).
+        const RED_THEN_BLUE: &[u8] = &[
+            0x52, 0x49, 0x46, 0x46, 0x84, 0x00, 0x00, 0x00, 0x57, 0x45, 0x42, 0x50, 0x56, 0x50,
+            0x38, 0x58, 0x0a, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03,
+            0x00, 0x00, 0x41, 0x4e, 0x49, 0x4d, 0x06, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x41, 0x4e, 0x4d, 0x46, 0x28, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x03, 0x00, 0x00, 0x03, 0x00, 0x00, 0x32, 0x00, 0x00, 0x02, 0x56, 0x50,
+            0x38, 0x4c, 0x0f, 0x00, 0x00, 0x00, 0x2f, 0x03, 0xc0, 0x00, 0x00, 0x07, 0x10, 0xfd,
+            0x8f, 0xfe, 0x07, 0x22, 0xa2, 0xff, 0x01, 0x00, 0x41, 0x4e, 0x4d, 0x46, 0x28, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03, 0x00, 0x00,
+            0x32, 0x00, 0x00, 0x00, 0x56, 0x50, 0x38, 0x4c, 0x0f, 0x00, 0x00, 0x00, 0x2f, 0x03,
+            0xc0, 0x00, 0x00, 0x07, 0x10, 0xd1, 0xff, 0xfe, 0x07, 0x22, 0xa2, 0xff, 0x01, 0x00,
+        ];
+        let super::Moves::Held(frames) = super::frames_of(RED_THEN_BLUE, 4, 4) else {
+            panic!("held still");
+        };
+        assert_eq!(frames.len(), 2);
+        // Near enough: the encoder may round a channel.
+        let first = &frames[0].0;
+        let second = &frames[1].0;
+        assert!(
+            first[0] > 250 && first[2] < 5,
+            "not red first: {:?}",
+            &first[..4]
+        );
+        assert!(
+            second[2] > 250 && second[0] < 5,
+            "not blue next: {:?}",
+            &second[..4]
+        );
+        assert_eq!(
+            super::reel_of(RED_THEN_BLUE, 4, 4).map(|reel| reel.len()),
+            Some(2),
+            "the viewer holds it still"
+        );
+        // A WebP that does not move is a picture, as before.
+        let mut still = Vec::new();
+        image::RgbaImage::from_pixel(4, 4, image::Rgba([0, 255, 0, 255]))
+            .write_to(
+                &mut std::io::Cursor::new(&mut still),
+                image::ImageFormat::WebP,
+            )
+            .expect("a still WebP");
+        assert!(matches!(super::frames_of(&still, 4, 4), super::Moves::Not));
+    }
+
     /// A GIF in a message too long to hold is played as it is decoded, every
     /// frame of it, round and round.
     #[test]
@@ -3151,16 +3201,12 @@ fn frames_of(bytes: &[u8], width: u32, height: u32) -> Moves {
 }
 
 fn frames_within(bytes: &[u8], width: u32, height: u32, most: usize) -> Moves {
-    use image::AnimationDecoder;
-    if kind_of(bytes) != "gif" {
-        return Moves::Not;
-    }
-    let Ok(decoder) = image::codecs::gif::GifDecoder::new(std::io::Cursor::new(bytes)) else {
+    let Some(animation) = animation(kind_of(bytes), std::io::Cursor::new(bytes)) else {
         return Moves::Not;
     };
     let mut frames = Vec::new();
     let mut held = 0;
-    for frame in decoder.into_frames() {
+    for frame in animation {
         let Ok(frame) = frame else {
             // Whatever was read before the file went wrong is still a loop,
             // and a short loop is better than a still picture.
@@ -3176,6 +3222,27 @@ fn frames_within(bytes: &[u8], width: u32, height: u32, most: usize) -> Moves {
     match frames.len() > 1 {
         true => Moves::Held(frames),
         false => Moves::Not,
+    }
+}
+
+/// The frames of a picture that can move: a GIF, or a WebP made to -- which
+/// is what some of this team's moving emoji are, and they stood still.
+fn animation<'a, R: std::io::BufRead + std::io::Seek + 'a>(
+    kind: &str,
+    reader: R,
+) -> Option<image::Frames<'a>> {
+    use image::AnimationDecoder;
+    match kind {
+        "gif" => Some(
+            image::codecs::gif::GifDecoder::new(reader)
+                .ok()?
+                .into_frames(),
+        ),
+        "webp" => {
+            let decoder = image::codecs::webp::WebPDecoder::new(reader).ok()?;
+            decoder.has_animation().then(|| decoder.into_frames())
+        }
+        _ => None,
     }
 }
 
@@ -3266,14 +3333,12 @@ impl Playing {
     /// The next frame, from the top again after the last. `None` for a file
     /// with none to give.
     fn decode(&mut self) -> Option<Frame> {
-        use image::AnimationDecoder;
         // Where it is, then from the top: a file that goes wrong part way
         // plays what came before.
         for _ in 0..2 {
             if self.frames.is_none() {
                 let reader = std::io::Cursor::new(self.gif.bytes.clone());
-                let decoder = image::codecs::gif::GifDecoder::new(reader).ok()?;
-                self.frames = Some(decoder.into_frames());
+                self.frames = Some(animation(kind_of(&self.gif.bytes), reader)?);
             }
             match self.frames.as_mut()?.next() {
                 Some(Ok(frame)) => {
@@ -3563,13 +3628,8 @@ impl Reel {
 /// Every frame of a moving picture at exactly `width` by `height`, for the
 /// viewer. `None` for anything with one frame, which is nearly everything.
 fn reel_of(bytes: &[u8], width: u32, height: u32) -> Option<Vec<(Vec<u8>, std::time::Duration)>> {
-    use image::AnimationDecoder;
-    if kind_of(bytes) != "gif" {
-        return None;
-    }
-    let decoder = image::codecs::gif::GifDecoder::new(std::io::Cursor::new(bytes)).ok()?;
     let mut reel = Reel::new(REEL_BYTES);
-    for frame in decoder.into_frames() {
+    for frame in animation(kind_of(bytes), std::io::Cursor::new(bytes))? {
         let Ok(frame) = frame else { break };
         let (numerator, denominator) = frame.delay().numer_denom_ms();
         let delay = std::time::Duration::from_micros(
