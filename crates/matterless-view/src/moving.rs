@@ -42,6 +42,9 @@ fn steady(delay: Duration) -> Duration {
 /// otherwise be held in memory for as long as the window is open.
 const ROOM: usize = 32 * 1024 * 1024;
 
+/// Drawn this recently, a picture is on screen and is not dropped for room.
+const ON_SCREEN: Duration = Duration::from_secs(2);
+
 /// One picture that moves, and where in its loop it is.
 #[derive(Debug)]
 pub struct Reel {
@@ -362,14 +365,17 @@ impl Mover {
 #[derive(Debug, Default)]
 pub struct Moving {
     reels: std::collections::HashMap<String, Mover>,
+    /// Dropped for room, and not yet asked for again.
+    dropped: Vec<String>,
 }
 
 impl Moving {
     /// Takes a picture that moves, replacing whatever was under that key.
     ///
-    /// Drops the least recently drawn ones when there is no room left. A
-    /// picture dropped is a picture that stops moving, not one that
-    /// disappears: the frame it was last left on is still in the atlas.
+    /// Drops the least recently drawn ones when there is no room left, but
+    /// never one on screen. A picture dropped stops on the frame it was left
+    /// on, so it is asked for again when it is next drawn: left still, an
+    /// emoji in a window open all day stopped moving for good.
     pub fn keep(&mut self, key: &str, reel: Reel) {
         self.put(key, Mover::Held(reel));
     }
@@ -381,17 +387,28 @@ impl Moving {
 
     fn put(&mut self, key: &str, mover: Mover) {
         self.reels.insert(key.to_string(), mover);
-        while self.reels.values().map(Mover::bytes).sum::<usize>() > ROOM && self.reels.len() > 1 {
+        self.dropped.retain(|dropped| dropped != key);
+        let now = Instant::now();
+        while self.reels.values().map(Mover::bytes).sum::<usize>() > ROOM {
             let Some(oldest) = self
                 .reels
                 .iter()
+                .filter(|(held, mover)| {
+                    held.as_str() != key && now.duration_since(mover.seen()) > ON_SCREEN
+                })
                 .min_by_key(|(_, mover)| mover.seen())
                 .map(|(key, _)| key.clone())
             else {
                 break;
             };
             self.reels.remove(&oldest);
+            self.dropped.push(oldest);
         }
+    }
+
+    /// The pictures dropped for room since last asked, to be asked for again.
+    pub fn dropped(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.dropped)
     }
 
     pub fn holds(&self, key: &str) -> bool {
@@ -778,5 +795,46 @@ mod tests {
             moving.due(now + Duration::from_millis(150), |_| true).len(),
             1
         );
+    }
+
+    /// A picture on screen is not dropped for room, and one that is dropped
+    /// is said, so it can be asked for again. Dropped and forgotten, an emoji
+    /// in a window open all day stood still on whatever frame it was left on.
+    #[test]
+    fn room_is_made_off_screen_and_what_went_is_said() {
+        let now = Instant::now();
+        let long_ago = now - Duration::from_secs(60);
+        // A quarter of the room each.
+        let big = |at: Instant| {
+            let frame = vec![0u8; ROOM / 8];
+            Reel::new(
+                8,
+                8,
+                vec![(frame.clone(), Duration::from_millis(50)); 2],
+                at,
+            )
+        };
+        let mut moving = Moving::default();
+        moving.keep("emoji/off", big(long_ago));
+        moving.keep("emoji/on1", big(now));
+        moving.keep("emoji/on2", big(now));
+        moving.keep("emoji/on3", big(now));
+        assert!(moving.dropped().is_empty(), "dropped with room to spare");
+        moving.keep("emoji/new", big(now));
+        assert!(!moving.holds("emoji/off"));
+        assert_eq!(moving.dropped(), vec!["emoji/off".to_string()]);
+        // Nothing left off screen: over the room rather than a picture on
+        // screen standing still.
+        moving.keep("emoji/more", big(now));
+        assert!(moving.dropped().is_empty());
+        for key in [
+            "emoji/on1",
+            "emoji/on2",
+            "emoji/on3",
+            "emoji/new",
+            "emoji/more",
+        ] {
+            assert!(moving.holds(key), "{key} was dropped while on screen");
+        }
     }
 }
