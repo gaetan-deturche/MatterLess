@@ -13203,6 +13203,75 @@ mod tests {
         );
     }
 
+    /// The strip over a hovered message steps aside while words are dragged
+    /// over: it sits on the first line, and the words under it could not be
+    /// seen to be chosen.
+    #[test]
+    fn the_strip_steps_aside_while_words_are_chosen() {
+        use super::UiEvent;
+        let store = matterless_store::Store::open_in_memory().expect("a store");
+        let channel: matterless_core::model::Channel = serde_json::from_value(serde_json::json!({
+            "id": "c2", "team_id": "t1", "type": "O", "name": "dev",
+            "display_name": "dev", "total_msg_count": 0, "total_msg_count_root": 0,
+            "last_post_at": 0, "delete_at": 0
+        }))
+        .expect("a channel");
+        store.upsert_channels(&[channel]).expect("stored");
+        let said: matterless_core::model::Post = serde_json::from_value(serde_json::json!({
+            "id": "p1", "channel_id": "c2", "user_id": "u1", "root_id": "",
+            "create_at": 1000, "update_at": 1000,
+            "message": "there is no switch for the cmdlets, so it could be an engine change"
+        }))
+        .expect("a post");
+        store.upsert_posts(&[said]).expect("stored");
+        let mut app = App::over(
+            Some(std::sync::Arc::new(store)),
+            "me".to_string(),
+            Some("c2".to_string()),
+        );
+        app.relayout();
+        app.scene();
+        let strip = |app: &mut App| {
+            app.targets()
+                .iter()
+                .any(|placed| placed.name.contains("/tool/"))
+        };
+        let row = app
+            .targets()
+            .into_iter()
+            .rfind(|placed| {
+                placed
+                    .name
+                    .strip_prefix("stream/row/")
+                    .is_some_and(|index| index.parse::<usize>().is_ok())
+            })
+            .map(|placed| placed.rect)
+            .expect("the message");
+        let (x, y) = (row.x + 70.0, row.bottom() - 12.0);
+        app.point_at(x, y);
+        assert!(strip(&mut app), "no strip over the hovered message");
+
+        app.scene();
+        let boxes = app.targets();
+        app.input.apply(UiEvent::PointerPressed, &boxes);
+        // As the window does with a press: the drag starts here.
+        app.select_words();
+        app.react();
+        app.input.settle();
+        app.point_at(x + 120.0, y);
+        app.scene();
+        assert!(app.stream.selected_text().is_some(), "nothing chosen");
+        assert!(!strip(&mut app), "the strip is still over the words");
+
+        let boxes = app.targets();
+        app.input.apply(UiEvent::PointerReleased, &boxes);
+        app.select_words();
+        app.react();
+        app.input.settle();
+        app.point_at(x + 121.0, y);
+        assert!(strip(&mut app), "the strip did not come back");
+    }
+
     fn typed(app: &mut App, text: &str) {
         app.input
             .apply(super::UiEvent::Typed(text.to_string()), &[]);

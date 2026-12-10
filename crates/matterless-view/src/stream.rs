@@ -2207,8 +2207,10 @@ impl Stream {
         let Some(Row::Post { post } | Row::Continuation { post }) = self.rows.get(index) else {
             return Vec::new();
         };
-        // Nothing to act on until the server has agreed it exists.
-        if post.pending || post.failed {
+        // Nothing to act on until the server has agreed it exists. Nor while
+        // words are being dragged over: it sits on the first line, and hid
+        // the very words being chosen.
+        if post.pending || post.failed || self.selecting {
             return Vec::new();
         }
         let inner = self.inner(within);
@@ -2246,7 +2248,7 @@ impl Stream {
     /// Where each of the reader's most-used sits on a row's strip.
     fn favourites(&self, index: usize, top: f32, within: Rect) -> Vec<(usize, Rect)> {
         let inner = self.inner(within);
-        let Some(laid) = self.laid.get(index) else {
+        let Some(laid) = self.laid.get(index).filter(|_| !self.selecting) else {
             return Vec::new();
         };
         crate::actions::favourites(
