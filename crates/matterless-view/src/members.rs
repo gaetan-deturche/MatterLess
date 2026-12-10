@@ -59,12 +59,17 @@ pub struct Members {
     link_boxes: std::cell::RefCell<Vec<(Rect, String)>>,
     people: Vec<Member>,
     waiting: bool,
+    /// Not the reader's channel: the server will not say who is in it.
+    outside: bool,
     scroll: f32,
     bar: crate::scrollbar::Scrollbar,
     /// How tall the channel's words came out at the width last drawn: rows
     /// are placed under them, and only drawing has the fonts to measure.
     about_height: std::cell::Cell<f32>,
 }
+
+/// Where the members would be, for a channel the reader is not in.
+const OUTSIDE: &str = "Join the channel to see who is in it";
 
 impl Members {
     pub fn open(&self) -> bool {
@@ -90,8 +95,17 @@ impl Members {
         self.say(purpose, header);
         self.people.clear();
         self.waiting = true;
+        self.outside = false;
         self.scroll = 0.0;
         self.about_height.set(0.0);
+    }
+
+    /// For a channel the reader is not in, whose members the server keeps
+    /// to the people in it: said so, rather than "nobody here".
+    pub fn outside(&mut self) {
+        self.people.clear();
+        self.waiting = false;
+        self.outside = true;
     }
 
     /// What the channel says about itself, again: it was edited.
@@ -164,9 +178,25 @@ impl Members {
         "Channel info"
     }
 
+    /// What the list says, instead of anybody's name.
+    pub fn says(&self) -> (String, &'static str) {
+        let said = match (self.waiting, self.outside, self.people.is_empty()) {
+            (true, _, _) => "still looking",
+            (false, true, _) => OUTSIDE,
+            (false, false, true) => "nobody here",
+            (false, false, false) => "",
+        };
+        (self.heading(), said)
+    }
+
+    /// How links name the channel shown.
+    pub fn handle(&self) -> &str {
+        &self.handle
+    }
+
     /// What the list of people is headed with.
     fn heading(&self) -> String {
-        match self.waiting {
+        match self.waiting || self.outside {
             true => "Members".to_string(),
             false => format!("Members \u{b7} {}", self.people.len()),
         }
@@ -431,9 +461,10 @@ impl Members {
         into.scene
             .glyphs(glyphs, into.palette.faint, into.palette.faint);
         if self.people.is_empty() {
-            let said = match self.waiting {
-                true => "still looking",
-                false => "nobody here",
+            let said = match (self.waiting, self.outside) {
+                (true, _) => "still looking",
+                (false, true) => OUTSIDE,
+                (false, false) => "nobody here",
             };
             let glyphs = into.painter.run(
                 into.fonts,

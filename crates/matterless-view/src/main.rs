@@ -7251,12 +7251,19 @@ impl App {
             .store
             .as_ref()
             .and_then(|store| store.channel(&channel).ok().flatten())
+            // One being looked at before joining is not in the store.
+            .or_else(|| self.previewing().cloned())
             // A group's name is a hash nobody types.
             .filter(|found| found.channel_type != "G")
             .map(|found| format!("~{}", found.name))
             .unwrap_or_default();
         self.members
             .show(&channel, &title, &handle, &about.purpose, &about.header);
+        // Not the reader's yet: the server refuses to say who is in it, so
+        // the list says so rather than "nobody here".
+        if self.previewing().is_some() {
+            self.members.outside();
+        }
         if (self.channel_rect().width - before).abs() >= 0.5 {
             self.relayout();
             self.parked = Some(Parked {
@@ -7264,7 +7271,7 @@ impl App {
                 left_at: self.stream.scroll,
             });
         }
-        if let Some(link) = self.link.as_ref() {
+        if let Some(link) = self.link.as_ref().filter(|_| self.previewing().is_none()) {
             link.send(matterless_view::live::Ask::Members {
                 channel_id: channel,
             });
@@ -13345,6 +13352,45 @@ mod tests {
                 Ok(_) => continue,
                 Err(error) => panic!("nothing was looked for: {error:?}"),
             }
+        }
+    }
+
+    /// A channel looked at before joining has its handle in its info, and
+    /// says why nobody is listed: the server will not tell a stranger who is
+    /// in it. It said "Members \u{b7} 0, nobody here", with no handle at all.
+    #[test]
+    fn a_previewed_channel_says_why_nobody_is_listed() {
+        use matterless_view::live::{Ask, Update};
+        let store = matterless_store::Store::open_in_memory().expect("a store");
+        let mut app = App::over(Some(std::sync::Arc::new(store)), "me".to_string(), None);
+        app.relayout();
+        let (link, mut asked) = matterless_view::live::unconnected();
+        app.link = Some(link);
+        let channel: matterless_core::model::Channel = serde_json::from_value(serde_json::json!({
+            "id": "x9", "team_id": "t1", "type": "O", "name": "impression-3d",
+            "display_name": "Impression 3D", "total_msg_count": 0, "total_msg_count_root": 0,
+            "last_post_at": 0, "delete_at": 0
+        }))
+        .expect("a channel");
+        app.apply(Update::Preview {
+            channel: Box::new(channel),
+            post_id: None,
+        });
+        app.show_members();
+
+        assert_eq!(app.members.handle(), "~impression-3d");
+        assert_eq!(
+            app.members.says(),
+            (
+                "Members".to_string(),
+                "Join the channel to see who is in it"
+            )
+        );
+        while let Ok(ask) = asked.try_recv() {
+            assert!(
+                !matches!(ask, Ask::Members { .. }),
+                "asked for members the server refuses"
+            );
         }
     }
 
