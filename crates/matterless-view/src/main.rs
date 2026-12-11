@@ -7126,6 +7126,7 @@ impl App {
         self.replying_to = Some(thread_name(root_id));
         self.resume(Which::Thread, &thread_name(root_id));
         self.thread = Some(stream);
+        self.followed.choose(root_id);
         // A thread open beside a conversation is a place of its own.
         if let Some(column) = self.sidebar.selected.clone() {
             self.remember_the_place(&format!("{column}#{root_id}"));
@@ -13258,6 +13259,77 @@ mod tests {
             app.input.focus(),
             Some(composer::NAME),
             "the caret left the box"
+        );
+    }
+
+    /// The highlighted thread in the list is the one open beside it: a click
+    /// moves the highlight, and a reply moving the thread up the list takes
+    /// the highlight with it.
+    #[test]
+    fn the_thread_open_is_the_one_highlighted() {
+        use super::UiEvent;
+        let store = matterless_store::Store::open_in_memory().expect("a store");
+        let channel: matterless_core::model::Channel = serde_json::from_value(serde_json::json!({
+            "id": "c2", "team_id": "t1", "type": "O", "name": "dev",
+            "display_name": "dev", "total_msg_count": 0, "total_msg_count_root": 0,
+            "last_post_at": 0, "delete_at": 0
+        }))
+        .expect("a channel");
+        store.upsert_channels(&[channel]).expect("stored");
+        let thread = |id: &str, last: i64| -> matterless_core::model::UserThread {
+            serde_json::from_value(serde_json::json!({
+                "id": id, "reply_count": 2, "last_reply_at": last,
+                "post": {
+                    "id": id, "channel_id": "c2", "user_id": "u1", "root_id": "",
+                    "create_at": 1000, "update_at": 1000, "message": format!("root {id}")
+                }
+            }))
+            .expect("a thread")
+        };
+        store
+            .upsert_threads(&[thread("r1", 3000), thread("r2", 2000), thread("r3", 1000)])
+            .expect("stored");
+        let store = std::sync::Arc::new(store);
+        let mut app = App::over(Some(store.clone()), "me".to_string(), None);
+        app.relayout();
+        app.open_channel(matterless_view::sidebar::THREADS);
+        app.relayout();
+        assert_eq!(
+            app.followed.chosen().map(|row| row.root_id.as_str()),
+            Some("r1")
+        );
+
+        let row = app
+            .targets()
+            .into_iter()
+            .find(|placed| placed.name == "followed/1")
+            .expect("the second thread")
+            .rect;
+        app.point_at(row.x + row.width / 2.0, row.y + row.height / 2.0);
+        for event in [UiEvent::PointerPressed, UiEvent::PointerReleased] {
+            let boxes = app.targets();
+            app.input.apply(event, &boxes);
+            app.react();
+            app.input.settle();
+        }
+        assert_eq!(
+            app.followed.chosen().map(|row| row.root_id.as_str()),
+            Some("r2"),
+            "the highlight stayed behind"
+        );
+
+        store
+            .upsert_threads(&[thread("r2", 4000)])
+            .expect("a reply");
+        app.followed.refresh(matterless_view::listing::followed(
+            &store,
+            "me",
+            super::THREADS,
+        ));
+        assert_eq!(
+            app.followed.chosen().map(|row| row.root_id.as_str()),
+            Some("r2"),
+            "the highlight stayed on the row, not the thread"
         );
     }
 

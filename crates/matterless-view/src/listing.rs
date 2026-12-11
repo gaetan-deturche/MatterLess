@@ -526,9 +526,28 @@ impl Listing {
     /// The same list again, changed underneath: kept where the reader had
     /// it, the highlight on the same row as far as there still is one.
     pub fn refresh(&mut self, found: Vec<Found>) {
+        // A reply moves its thread to the top, so the row is followed by
+        // what it is rather than by where it was.
+        let was = self.found.get(self.chosen).map(|row| row.post_id.clone());
         self.found = found;
-        self.chosen = self.chosen.min(self.found.len().saturating_sub(1));
+        self.chosen = was
+            .and_then(|was| self.found.iter().position(|row| row.post_id == was))
+            .unwrap_or(self.chosen)
+            .min(self.found.len().saturating_sub(1));
         self.waiting = false;
+    }
+
+    /// The highlighted row.
+    pub fn chosen(&self) -> Option<&Found> {
+        self.found.get(self.chosen)
+    }
+
+    /// Highlights the row of the thread open beside the list, however it
+    /// was opened.
+    pub fn choose(&mut self, root_id: &str) {
+        if let Some(at) = self.found.iter().position(|row| row.root_id == root_id) {
+            self.chosen = at;
+        }
     }
 
     pub fn hide(&mut self) {
@@ -651,7 +670,9 @@ impl Listing {
             if let Some(at) = clicked
                 .strip_prefix(&format!("{}/", self.name))
                 .and_then(|at| at.parse::<usize>().ok())
+                .filter(|at| *at < self.found.len())
             {
+                self.chosen = at;
                 return self.found.get(at).cloned().map(Box::new).map(Did::Open);
             }
         }
