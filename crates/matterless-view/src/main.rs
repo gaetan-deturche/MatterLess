@@ -7846,7 +7846,18 @@ impl App {
 
     /// Shuts it, and gives the row its words back.
     fn shut_the_editor(&mut self, input: &mut Input) {
+        // Back to the box under the message: on the threads list the
+        // channel's box is not even drawn, and what was typed next went there.
+        let in_thread = self.edit.for_post.as_ref().is_some_and(|post_id| {
+            self.thread
+                .as_ref()
+                .is_some_and(|thread| thread.holds(post_id))
+        });
+        let had = input.focus() == Some(matterless_view::edit::NAME);
         self.edit.hide(input);
+        if had && in_thread {
+            input.focus_on(THREAD_COMPOSER);
+        }
         self.relayout();
         self.redraw();
     }
@@ -13536,6 +13547,129 @@ mod tests {
         assert_eq!(app.input.focus(), Some(matterless_view::edit::NAME));
         typed(&mut app, "!");
         assert_eq!(app.edit.box_of.text(), "a reply!");
+    }
+
+    /// An edit made from a thread's message menu hands the keyboard back to
+    /// that thread's box. It went to the channel's, which the threads list
+    /// does not draw, so what was typed next went nowhere to be seen.
+    #[test]
+    fn an_edit_saved_in_a_thread_gives_the_keyboard_back_to_its_box() {
+        use super::UiEvent;
+        let mut app = window_with_two_threads();
+        app.open_channel(matterless_view::sidebar::THREADS);
+        app.relayout();
+        app.open_thread("root-a");
+        app.relayout();
+        app.offer_message_menu("mine", Rect::new(900.0, 300.0, 20.0, 20.0));
+        let item = app
+            .targets()
+            .into_iter()
+            .find(|placed| placed.name == "menu/edit")
+            .expect("an edit item")
+            .rect;
+        app.point_at(item.x + item.width / 2.0, item.y + item.height / 2.0);
+        for event in [UiEvent::PointerPressed, UiEvent::PointerReleased] {
+            let boxes = app.targets();
+            app.input.apply(event, &boxes);
+            if app.menu.open()
+                && let Some((about, chosen)) = app.menu.react(&app.input)
+            {
+                app.act_on_menu(&about, &chosen);
+            }
+            app.react();
+            app.input.settle();
+        }
+        assert!(app.edit.open(), "the menu did not open the editor");
+        typed(&mut app, "!");
+        app.input.apply(
+            UiEvent::Key {
+                key: super::Key::Enter,
+                down: true,
+            },
+            &[],
+        );
+        app.react();
+        app.input.spent_keys();
+        assert!(!app.edit.open(), "Enter did not save");
+        typed(&mut app, "next");
+        assert_eq!(app.thread_composer.text(), "next");
+        assert_eq!(app.composer.text(), "");
+    }
+
+    /// The same from a channel's own message menu: the keyboard goes back
+    /// to the channel's box, with a thread open beside it or not.
+    #[test]
+    fn an_edit_saved_in_a_channel_gives_the_keyboard_back_to_its_box() {
+        use super::UiEvent;
+        for beside in [false, true] {
+            let store = matterless_store::Store::open_in_memory().expect("a store");
+            let channel: matterless_core::model::Channel =
+                serde_json::from_value(serde_json::json!({
+                    "id": "c1", "team_id": "t1", "type": "O", "name": "town",
+                    "display_name": "Town", "total_msg_count": 2, "total_msg_count_root": 2,
+                    "last_post_at": 2000, "delete_at": 0
+                }))
+                .expect("a channel");
+            store.upsert_channels(&[channel]).expect("stored");
+            let post = |id: &str, user: &str, at: i64, message: &str| {
+                serde_json::from_value::<matterless_core::model::Post>(serde_json::json!({
+                    "id": id, "channel_id": "c1", "user_id": user, "root_id": "",
+                    "create_at": at, "update_at": at, "message": message
+                }))
+                .expect("a post")
+            };
+            store
+                .upsert_posts(&[
+                    post("theirs", "amy", 1000, "a thread"),
+                    post("mine", "me", 2000, "a reply"),
+                ])
+                .expect("stored");
+            let mut app = App::over(
+                Some(std::sync::Arc::new(store)),
+                "me".to_string(),
+                Some("c1".to_string()),
+            );
+            app.relayout();
+            if beside {
+                app.open_thread("theirs");
+                app.relayout();
+            }
+            app.offer_message_menu("mine", Rect::new(300.0, 300.0, 20.0, 20.0));
+            let item = app
+                .targets()
+                .into_iter()
+                .find(|placed| placed.name == "menu/edit")
+                .expect("an edit item")
+                .rect;
+            app.point_at(item.x + item.width / 2.0, item.y + item.height / 2.0);
+            for event in [UiEvent::PointerPressed, UiEvent::PointerReleased] {
+                let boxes = app.targets();
+                app.input.apply(event, &boxes);
+                if app.menu.open()
+                    && let Some((about, chosen)) = app.menu.react(&app.input)
+                {
+                    app.act_on_menu(&about, &chosen);
+                }
+                app.react();
+                app.input.settle();
+            }
+            assert!(app.edit.open(), "the menu did not open the editor");
+            typed(&mut app, "!");
+            assert_eq!(app.edit.box_of.text(), "a reply!");
+            app.input.apply(
+                UiEvent::Key {
+                    key: super::Key::Enter,
+                    down: true,
+                },
+                &[],
+            );
+            app.react();
+            app.input.spent_keys();
+            assert!(!app.edit.open(), "Enter did not save");
+            typed(&mut app, "next");
+            assert_eq!(app.composer.text(), "next", "thread beside: {beside}");
+            assert_eq!(app.thread_composer.text(), "");
+        }
     }
 
     /// Once the reader is in another thread, what they type is theirs to
