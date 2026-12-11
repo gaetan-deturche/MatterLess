@@ -404,10 +404,41 @@ impl Surface {
 struct Store {
     surface: Surface,
     images: HashMap<String, Option<Held>>,
-    /// Thrown away and not yet reported, so whoever asked for them knows to
-    /// ask again if they come back on screen.
-    forgotten: Vec<String>,
+    /// Thrown away, so whoever asked for them knows to ask again if they
+    /// come back on screen.
+    forgotten: Thrown,
     what: &'static str,
+}
+
+/// Pictures thrown out of a sheet, given back to be asked for again only
+/// once something looks for one.
+///
+/// Not as soon as they go. A picture wanted but never drawn -- a closed
+/// picker's whole grid, a sidebar's rows scrolled away -- went the moment the
+/// sheet was full, was asked for again at once, read off the disk, decoded,
+/// filled the sheet, and went again: 37 MB a second off the disk and two
+/// cores, for as long as the window was open.
+#[derive(Debug, Default)]
+struct Thrown {
+    out: std::collections::HashSet<String>,
+    missed: Vec<String>,
+}
+
+impl Thrown {
+    fn threw(&mut self, key: String) {
+        self.out.insert(key);
+    }
+
+    /// Something was drawn under a key this sheet no longer holds.
+    fn looked_for(&mut self, key: &str) {
+        if self.out.remove(key) {
+            self.missed.push(key.to_string());
+        }
+    }
+
+    fn take(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.missed)
+    }
 }
 
 impl Store {
@@ -415,14 +446,17 @@ impl Store {
         Ok(Self {
             surface: Surface::new(gpu, size)?,
             images: HashMap::new(),
-            forgotten: Vec::new(),
+            forgotten: Thrown::default(),
             what,
         })
     }
 
     /// The slot a picture was written to, marking it as drawn.
     fn image(&mut self, key: &str, now: u64) -> Option<Slot> {
-        let held = self.images.get_mut(key)?.as_mut()?;
+        let Some(Some(held)) = self.images.get_mut(key) else {
+            self.forgotten.looked_for(key);
+            return None;
+        };
         held.used = now;
         Some(held.slot)
     }
@@ -527,7 +561,7 @@ impl Store {
         self.images.retain(|key, held| {
             let keeping = held.as_ref().is_some_and(|held| held.used + KEEP >= now);
             if !keeping {
-                forgotten.push(key.clone());
+                forgotten.threw(key.clone());
             }
             keeping
         });
@@ -551,7 +585,7 @@ impl Store {
             let Some(slot) = self.surface.pen.reserve(width, height) else {
                 // It fitted a moment ago and does not now, which can only mean
                 // the sheet is genuinely full of things being looked at.
-                self.forgotten.push(key);
+                self.forgotten.threw(key);
                 continue;
             };
             self.surface
@@ -763,8 +797,8 @@ impl Atlas {
     /// torn up when a picture is thrown away, or a reader who scrolls back up
     /// to it finds a gap that nothing will ever fill.
     pub fn forgotten(&mut self) -> Vec<String> {
-        let mut all = std::mem::take(&mut self.faces.forgotten);
-        all.append(&mut self.pictures.forgotten);
+        let mut all = self.faces.forgotten.take();
+        all.append(&mut self.pictures.forgotten.take());
         all
     }
 
@@ -1058,5 +1092,25 @@ mod tests {
             "letters lost room: {} against {band}",
             LETTERS.0 * LETTERS.1
         );
+    }
+
+    /// A picture thrown out is given back to be asked for again once it is
+    /// looked for, and not before: given back at once, one wanted but never
+    /// drawn went round forever, off the disk and into a full sheet.
+    #[test]
+    fn a_thrown_picture_comes_back_when_it_is_looked_for() {
+        let mut thrown = Thrown::default();
+        thrown.threw("emoji/a".to_string());
+        thrown.threw("emoji/b".to_string());
+        assert!(
+            thrown.take().is_empty(),
+            "asked for again before anything looked"
+        );
+        thrown.looked_for("emoji/a");
+        thrown.looked_for("emoji/never-held");
+        assert_eq!(thrown.take(), vec!["emoji/a".to_string()]);
+        // Once: it is asked for, and it is the asking that brings it back.
+        thrown.looked_for("emoji/a");
+        assert!(thrown.take().is_empty());
     }
 }
