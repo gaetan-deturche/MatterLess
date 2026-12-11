@@ -703,6 +703,11 @@ impl Picker {
 
     /// The pictures the offered set needs, so the caller can fetch them.
     pub fn wants(&self) -> Vec<(String, u32, u32)> {
+        // Nothing once closed: the grid is kept, and wanting all of it kept
+        // every custom emoji the server has in the atlas for nothing.
+        if !self.open() {
+            return Vec::new();
+        }
         self.found
             .iter()
             .chain(self.tabs.iter().map(|(_, mark)| mark))
@@ -752,6 +757,12 @@ mod tests {
                 .wants()
                 .iter()
                 .any(|(key, _, _)| key.ends_with("id00"))
+        );
+        // Closed, it wants none of them.
+        picker.hide(&mut Input::default());
+        assert!(
+            picker.wants().is_empty(),
+            "a closed picker still wants its grid"
         );
     }
 

@@ -402,13 +402,22 @@ impl Moving {
                 break;
             };
             self.reels.remove(&oldest);
-            self.dropped.push(oldest);
+            if !self.dropped.contains(&oldest) {
+                self.dropped.push(oldest);
+            }
         }
     }
 
-    /// The pictures dropped for room since last asked, to be asked for again.
-    pub fn dropped(&mut self) -> Vec<String> {
-        std::mem::take(&mut self.dropped)
+    /// The pictures dropped for room that are being drawn again, to be asked
+    /// for again. Only those: one merely wanted -- the picker's whole grid,
+    /// kept after it closed -- was asked for, decoded, dropped for room and
+    /// asked for again, forever, reading the disk at 37 MB a second.
+    pub fn dropped(&mut self, drawn: impl Fn(&str) -> bool) -> Vec<String> {
+        let (again, still): (Vec<String>, Vec<String>) = std::mem::take(&mut self.dropped)
+            .into_iter()
+            .partition(|key| drawn(key));
+        self.dropped = still;
+        again
     }
 
     pub fn holds(&self, key: &str) -> bool {
@@ -819,14 +828,19 @@ mod tests {
         moving.keep("emoji/on1", big(now));
         moving.keep("emoji/on2", big(now));
         moving.keep("emoji/on3", big(now));
-        assert!(moving.dropped().is_empty(), "dropped with room to spare");
+        assert!(
+            moving.dropped(|_| true).is_empty(),
+            "dropped with room to spare"
+        );
         moving.keep("emoji/new", big(now));
         assert!(!moving.holds("emoji/off"));
-        assert_eq!(moving.dropped(), vec!["emoji/off".to_string()]);
+        // Not asked for again until it is drawn again.
+        assert!(moving.dropped(|_| false).is_empty());
+        assert_eq!(moving.dropped(|_| true), vec!["emoji/off".to_string()]);
         // Nothing left off screen: over the room rather than a picture on
         // screen standing still.
         moving.keep("emoji/more", big(now));
-        assert!(moving.dropped().is_empty());
+        assert!(moving.dropped(|_| true).is_empty());
         for key in [
             "emoji/on1",
             "emoji/on2",

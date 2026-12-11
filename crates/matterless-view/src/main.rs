@@ -6287,9 +6287,11 @@ impl App {
         wanted.extend(self.composer.wants());
         wanted.extend(self.thread_composer.wants());
         // A moving picture dropped for room is asked for again, off the disk,
-        // the next time it is wanted: otherwise it stands still for good.
-        for key in self.moving.dropped() {
-            self.asked.remove(&key);
+        // once it is drawn again: otherwise it stands still for good.
+        if let Some(view) = self.view.as_ref() {
+            for key in self.moving.dropped(|key| view.atlas.drawn(key)) {
+                self.asked.remove(&key);
+            }
         }
         for (key, width, height) in wanted {
             let (width, height) = (self.device(width), self.device(height));
