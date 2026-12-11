@@ -9865,6 +9865,7 @@ impl App {
     fn paint(&mut self, waiting: bool) {
         let building =
             matterless_view::timing::watch("building the frame", self.stream.rows.len(), "rows");
+        matterless_view::caret::frame();
         // A box that grew without the conversation being told is a box drawn
         // over the last message.
         if (self.composer.height(), self.thread_composer.height()) != self.laid_against {
@@ -11296,12 +11297,18 @@ impl ApplicationHandler<Update> for App {
             });
         #[cfg(not(windows))]
         let revealing = None;
+        // The caret's next blink, while one is on screen.
+        let blinking = matterless_view::caret::next(std::time::Instant::now());
+        if matterless_view::caret::due(std::time::Instant::now()) {
+            self.redraw();
+        }
         let next = [
             revealing,
             next,
             written,
             playing,
             spinning,
+            blinking,
             self.tooltip.wakes(),
             self.rest.wakes(),
             self.unreachable.wakes(std::time::Instant::now()),
@@ -11532,6 +11539,13 @@ impl ApplicationHandler<Update> for App {
         ) {
             self.in_use();
         }
+        // A key or a click shows the caret solid again, wherever it now is.
+        if matches!(
+            event,
+            WindowEvent::KeyboardInput { .. } | WindowEvent::MouseInput { .. }
+        ) {
+            matterless_view::caret::restart(std::time::Instant::now());
+        }
         match event {
             WindowEvent::CloseRequested => {
                 // Closing HIDES the window, and the tray is what says so.
@@ -11653,7 +11667,10 @@ impl ApplicationHandler<Update> for App {
             }
             // Not while minimised: Windows can leave a minimised window the
             // active one, and then it reports the keyboard as still here.
-            WindowEvent::Focused(focused) => self.focus_changed(focused && !self.minimized),
+            WindowEvent::Focused(focused) => {
+                matterless_view::caret::window(focused, std::time::Instant::now());
+                self.focus_changed(focused && !self.minimized)
+            }
             WindowEvent::CursorLeft { .. } => {
                 self.input.apply(UiEvent::PointerLeft, &[]);
                 self.watch_pointer();

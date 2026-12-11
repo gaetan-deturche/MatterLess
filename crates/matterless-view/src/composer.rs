@@ -2332,9 +2332,12 @@ impl Composer {
             squiggle(scene, x, y + self.line() - 4.0, width, wrong);
         }
 
-        // Solid rather than blinking: a blink needs a clock and a redraw of its
-        // own, and this window only draws when something happens.
-        if focused && let Some((x, y)) = self.caret(within) {
+        // Blinking while the window has the keyboard, so the reader can see
+        // where what they type will go.
+        if focused
+            && crate::caret::shown(std::time::Instant::now())
+            && let Some((x, y)) = self.caret(within)
+        {
             scene.fill(
                 x,
                 y,
