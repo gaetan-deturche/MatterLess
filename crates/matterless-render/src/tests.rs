@@ -1326,26 +1326,49 @@ fn an_add_keeps_who_did_it_only_while_they_all_agree() {
     assert_eq!(system_text(&rows), "bob and cal were added to the channel");
 }
 
-/// The watermark can fall inside a run. The divider belongs above the whole
-/// merged row: there is no longer a post in there for it to sit in front of.
+/// Nobody coming or going is unread: the server counts none of them and
+/// leaves the watermark before them, so the divider stood on a join notice
+/// every time the channel was opened. It goes above the first real message
+/// after them instead, and nowhere when there is none.
 #[test]
-fn the_unread_divider_lands_above_a_merged_run() {
-    let mut posts = Vec::new();
-    for (at, who) in ["amy", "bob", "cal"].into_iter().enumerate() {
-        let mut left = with_props(
-            post(who, who, 1_000 + at as Timestamp * 1_000),
-            serde_json::json!({ "username": who }),
-        );
-        left.post_type = "system_leave_channel".to_string();
+fn comings_and_goings_never_carry_the_unread_divider() {
+    let gone = |who: &str, at: Timestamp| {
+        let mut left = with_props(post(who, who, at), serde_json::json!({ "username": who }));
+        left.post_type = "system_join_channel".to_string();
         left.message = String::new();
-        posts.push(left);
-    }
-
+        left
+    };
     let mut asked = options(ThreadMode::Flat);
-    // After the first of them, before the last.
     asked.last_viewed_at = 1_500;
-    let rows = plan_channel(&posts, &HashMap::new(), &asked);
-    assert_eq!(kinds(&rows), vec!["unread", "system"]);
+
+    // One alone, and a run merged into one row.
+    let one = vec![post("said", "amy", 1_000), gone("bob", 2_000)];
+    let rows = plan_channel(&one, &HashMap::new(), &asked);
+    assert!(!kinds(&rows).contains(&"unread"), "{:?}", kinds(&rows));
+    let run = vec![gone("amy", 1_000), gone("bob", 2_000), gone("cal", 3_000)];
+    let rows = plan_channel(&run, &HashMap::new(), &asked);
+    assert!(!kinds(&rows).contains(&"unread"), "{:?}", kinds(&rows));
+
+    // A message after them is unread, and carries it.
+    let then = vec![
+        post("said", "amy", 1_000),
+        gone("bob", 2_000),
+        post("new", "cal", 3_000),
+    ];
+    let rows = plan_channel(&then, &HashMap::new(), &asked);
+    let at = kinds(&rows);
+    let divider = at
+        .iter()
+        .position(|kind| *kind == "unread")
+        .expect("a divider");
+    assert_eq!(
+        at[divider + 1..]
+            .iter()
+            .filter(|kind| **kind == "post")
+            .count(),
+        1
+    );
+    assert!(!at[divider..].contains(&"system"), "{at:?}");
 }
 
 /// An unknown type must still read as English rather than as a slug: the shell

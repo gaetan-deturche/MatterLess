@@ -1664,6 +1664,10 @@ pub fn plan_channel(
     // The divider belongs above the first post newer than the watermark. If the
     // page above already contains such a post, it carries the divider, and
     // emitting another here would put one on every page.
+    //
+    // Never above somebody coming or going: the server counts none of them as
+    // unread and leaves the watermark before them, so the divider sat on a
+    // join notice every time the channel was opened.
     let mut divider_placed = options.last_viewed_at == 0
         || options
             .preceding
@@ -1745,11 +1749,6 @@ pub fn plan_channel(
                 .iter()
                 .map(|(post, _)| *post)
                 .collect();
-            let newest = run.last().expect("a run of at least two");
-            if !divider_placed && newest.create_at > options.last_viewed_at {
-                rows.push(Row::UnreadDivider);
-                divider_placed = true;
-            }
             rows.push(Row::System {
                 post_id: post.id.clone(),
                 // Mattermost's own name for the same row, so a reader of this
@@ -1771,7 +1770,10 @@ pub fn plan_channel(
             current_day = Some(day);
             broke_run = true;
         }
-        if !divider_placed && post.create_at > options.last_viewed_at {
+        if !divider_placed
+            && post.create_at > options.last_viewed_at
+            && a_coming_or_going(&post.post_type).is_none()
+        {
             rows.push(Row::UnreadDivider);
             divider_placed = true;
             broke_run = true;
