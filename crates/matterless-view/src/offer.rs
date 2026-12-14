@@ -32,6 +32,8 @@ pub const CHANNELS: char = '~';
 /// An emoji by name, `:smile:`, as every Mattermost client completes it.
 pub const EMOJI: char = ':';
 pub const SIGILS: [char; 3] = [PEOPLE, CHANNELS, EMOJI];
+/// A slash command, at the very start of a message only.
+pub const COMMANDS: char = '/';
 /// What opens a list in the search box, where a name follows a modifier
 /// rather than a sigil, and the sigil each stands for.
 pub const SEARCH_TAGS: [(&str, char); 3] =
@@ -60,6 +62,8 @@ const ROWS: usize = 6;
 const ROW: f32 = 30.0;
 const PADDING: f32 = 6.0;
 const WIDTH: f32 = 320.0;
+/// A command's row carries its arguments and what it does.
+const WIDE: f32 = 560.0;
 const CORNER: f32 = 8.0;
 const FACE: f32 = 20.0;
 /// How far above the box it floats, so the two do not touch.
@@ -74,6 +78,8 @@ pub struct Offer {
     pub found: Vec<Suggestion>,
     /// Which row Return would take. Always a real row while the list is up.
     pub chosen: usize,
+    /// The first row on show, when there are more than fit.
+    top: usize,
     /// Where the half-typed name begins across the window, which is where the
     /// list hangs from: at the box's left edge it was a list for a word typed
     /// at the far end of the line.
@@ -117,6 +123,22 @@ impl Offer {
             true => self.chosen.min(self.found.len().saturating_sub(1)),
             false => 0,
         };
+        if !carried {
+            self.top = 0;
+        }
+        self.keep_chosen_in_view();
+    }
+
+    /// Scrolls the rows on show so the chosen one is among them.
+    fn keep_chosen_in_view(&mut self) {
+        let shown = self.shown();
+        self.top = self.top.min(self.found.len().saturating_sub(shown));
+        if self.chosen < self.top {
+            self.top = self.chosen;
+        }
+        if shown > 0 && self.chosen >= self.top + shown {
+            self.top = self.chosen + 1 - shown;
+        }
     }
 
     pub fn hide(&mut self) {
@@ -124,6 +146,7 @@ impl Offer {
         self.found.clear();
         self.said.clear();
         self.chosen = 0;
+        self.top = 0;
         self.pointed = None;
     }
 
@@ -149,7 +172,11 @@ impl Offer {
             false => (box_of.y - LIFT - within.y).max(0.0),
         };
         let height = wanted.min(room);
-        let width = WIDTH.min(box_of.width.max(120.0));
+        let width = match self.sigil {
+            COMMANDS => WIDE,
+            _ => WIDTH,
+        }
+        .min(box_of.width.max(120.0));
         // Half a row's padding back, so the first row's words line up with the
         // name under them rather than the list's edge.
         let left = self
@@ -175,10 +202,10 @@ impl Offer {
             // Over the conversation and over the box: it is in front of both.
             depth: 7,
         }];
-        for at in 0..self.shown() {
+        for at in self.top..self.top + self.shown() {
             placed.push(Placed {
                 name: named().of(&format!("row/{at}")),
-                rect: self.row(panel, at),
+                rect: self.row(panel, at - self.top),
                 depth: 8,
             });
         }
@@ -220,7 +247,7 @@ impl Offer {
         let pointed = input
             .hovered()
             .and_then(|name| self.row_at(name))
-            .filter(|at| *at < self.shown());
+            .filter(|at| *at < self.found.len());
         if let Some(at) = pointed
             && self.pointed != pointed
         {
@@ -229,13 +256,14 @@ impl Offer {
         self.pointed = pointed;
         // Wrapping, because a list this short is one where walking off an end
         // and expecting the other is the natural thing to try.
-        let shown = self.shown().max(1);
+        let all = self.found.len().max(1);
         if input.struck(Key::Down) {
-            self.chosen = (self.chosen + 1) % shown;
+            self.chosen = (self.chosen + 1) % all;
         }
         if input.struck(Key::Up) {
-            self.chosen = (self.chosen + shown - 1) % shown;
+            self.chosen = (self.chosen + all - 1) % all;
         }
+        self.keep_chosen_in_view();
         if input.struck(Key::Enter) || input.struck(Key::Tab) {
             return self.found.get(self.chosen).cloned().map(Chose::Name);
         }
@@ -278,8 +306,8 @@ impl Offer {
             .fill(palette.surface)
             .draw(scene);
 
-        for at in 0..self.shown() {
-            let row = self.row(panel, at);
+        for at in self.top..self.top + self.shown() {
+            let row = self.row(panel, at - self.top);
             // One mark, for the row Return takes, wherever the arrows or the
             // pointer put it: in `ground`, as the switcher marks its own.
             if at == self.chosen {
@@ -314,10 +342,17 @@ impl Offer {
             let style = crate::listing::label(false);
             // The aside keeps its room and the label is what gets cut: the
             // link is the part that cannot be guessed.
-            let aside = match one.aside.is_empty() {
+            // Never more than most of the row: a command's description is a
+            // sentence, and its name is what is being chosen.
+            let room = (row.right() - left - 8.0).max(0.0);
+            let aside_said = match one.aside.is_empty() {
+                true => String::new(),
+                false => matterless_layout::elided(fonts, &one.aside, room * 0.6, style),
+            };
+            let aside = match aside_said.is_empty() {
                 true => 0.0,
                 false => {
-                    matterless_layout::extent_of(fonts, &one.aside, f32::MAX, style).width + 8.0
+                    matterless_layout::extent_of(fonts, &aside_said, f32::MAX, style).width + 8.0
                 }
             };
             let said = matterless_layout::elided(
@@ -332,7 +367,7 @@ impl Offer {
             if aside > 0.0 {
                 let glyphs = painter.run(
                     fonts,
-                    &one.aside,
+                    &aside_said,
                     left + width + 8.0,
                     row.y + 6.0,
                     Run::label(f32::MAX),
@@ -418,6 +453,40 @@ mod tests {
         assert_eq!(offer.chosen, 2, "up from the first goes to the last");
         offer.react(&struck(Key::Down));
         assert_eq!(offer.chosen, 0, "and down from the last comes back");
+    }
+
+    /// A list longer than the rows on show scrolls with the arrows, so the
+    /// team's thirtieth command can be reached without typing its name.
+    #[test]
+    fn a_long_list_scrolls_to_the_row_chosen() {
+        let box_of = Rect::new(100.0, 500.0, 900.0, 60.0);
+        let within = Rect::new(100.0, 40.0, 900.0, 520.0);
+        let names: Vec<String> = (0..10).map(|at| format!("c{at}")).collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        let mut offer = Offer::default();
+        offer.show(COMMANDS, "", some(&names));
+        for _ in 0..7 {
+            offer.react(&struck(Key::Down));
+        }
+        assert_eq!(offer.chosen, 7);
+        let rows: Vec<String> = offer
+            .boxes(box_of, within)
+            .into_iter()
+            .map(|placed| placed.name)
+            .filter(|name| name.contains("row/"))
+            .collect();
+        assert_eq!(rows.len(), ROWS);
+        assert!(rows.contains(&"offer/row/7".to_string()), "{rows:?}");
+        offer.react(&struck(Key::Down));
+        offer.react(&struck(Key::Down));
+        offer.react(&struck(Key::Down));
+        assert_eq!(offer.chosen, 0, "down from the last comes back to the top");
+        assert!(
+            offer
+                .boxes(box_of, within)
+                .iter()
+                .any(|placed| placed.name == "offer/row/0")
+        );
     }
 
     /// Moving the pointer onto a row chooses it, as the arrows do; a pointer

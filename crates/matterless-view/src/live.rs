@@ -30,6 +30,13 @@ pub enum Update {
     Changed(Vec<Delta>),
     /// The connection could not be made at all, with the reason.
     Failed(String),
+    /// The slash commands a team offers.
+    Commands {
+        team_id: String,
+        commands: Vec<matterless_core::model::SlashCommand>,
+    },
+    /// A command answered with somewhere to go.
+    Goto { href: String },
     /// The server could not be reached, and is tried again in `again_in`.
     Unreachable {
         again_in: std::time::Duration,
@@ -394,6 +401,15 @@ pub enum Ask {
     Thread { root_id: String, channel_id: String },
     /// Join a public channel, then open it.
     Join { channel_id: String },
+    /// The slash commands a team offers, for the list typing `/` opens.
+    Commands { team_id: String },
+    /// Runs a slash command where it was typed.
+    Command {
+        channel_id: String,
+        team_id: String,
+        root_id: String,
+        command: String,
+    },
     /// A channel the reader is not in, named by a link to it: found, and its
     /// recent messages fetched, without joining it.
     Preview {
@@ -1477,6 +1493,48 @@ async fn run(
                         match rest.set_reminder(&me_id, &post_id, when).await {
                             Ok(()) => println!("reminder set on {post_id}"),
                             Err(error) => eprintln!("setting a reminder: {error}"),
+                        }
+                    }
+                    Ask::Commands { team_id } => match rest.slash_commands(&team_id).await {
+                        Ok(commands) => wake.wake(Update::Commands { team_id, commands }),
+                        Err(error) => eprintln!("listing commands for {team_id}: {error}"),
+                    },
+                    Ask::Command {
+                        channel_id,
+                        team_id,
+                        root_id,
+                        command,
+                    } => {
+                        // A dialog the command opens belongs where it was typed.
+                        pressed_in = (channel_id.clone(), team_id.clone());
+                        let trigger = command.split_whitespace().next().unwrap_or_default();
+                        match rest
+                            .execute_command(&channel_id, &team_id, &root_id, &command)
+                            .await
+                        {
+                            Ok(answer) => {
+                                println!("ran {trigger}");
+                                if !answer.goto_location.is_empty() {
+                                    wake.wake(Update::Goto {
+                                        href: answer.goto_location,
+                                    });
+                                }
+                            }
+                            Err(error) => {
+                                eprintln!("running {trigger}: {error}");
+                                let said = match &error {
+                                    matterless_core::Error::Api(api, _) if !api.message.is_empty() => {
+                                        api.message.clone()
+                                    }
+                                    other => other.to_string(),
+                                };
+                                let deltas = said_only_to_me(
+                                    &engine, &context, &channel_id, &root_id, &said,
+                                );
+                                if !deltas.is_empty() {
+                                    wake.wake(Update::Changed(deltas));
+                                }
+                            }
                         }
                     }
                     Ask::Preview { team, name, href } => {
@@ -4549,6 +4607,43 @@ async fn around_quoted(rest: &RestClient, channel_id: &str, post_id: &str) -> Ve
 
 /// Keeps a channel's messages for reading before it is joined, and learns
 /// who wrote them.
+/// A line in the conversation only this reader sees, as the server's own
+/// ephemeral answers are: why a command could not run.
+fn said_only_to_me(
+    engine: &SyncEngine,
+    context: &SyncContext,
+    channel_id: &str,
+    root_id: &str,
+    said: &str,
+) -> Vec<Delta> {
+    let now = crate::clock::now() * 1_000;
+    let post: matterless_core::model::Post = match serde_json::from_value(serde_json::json!({
+        "id": format!("ephemeral-{now}"),
+        "channel_id": channel_id,
+        "root_id": root_id,
+        "user_id": context.me.id,
+        "create_at": now,
+        "update_at": now,
+        "message": said,
+        "type": "system_ephemeral",
+    })) {
+        Ok(post) => post,
+        Err(error) => {
+            eprintln!("an ephemeral line: {error}");
+            return Vec::new();
+        }
+    };
+    let event = matterless_core::Event::Posted {
+        channel_id: channel_id.to_string(),
+        post: Box::new(post),
+        mentioned: None,
+    };
+    engine.apply_event(&event, context).unwrap_or_else(|error| {
+        eprintln!("keeping an ephemeral line: {error}");
+        Vec::new()
+    })
+}
+
 async fn keep_previewed(
     rest: &RestClient,
     engine: &SyncEngine,

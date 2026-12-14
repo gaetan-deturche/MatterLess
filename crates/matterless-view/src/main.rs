@@ -668,6 +668,8 @@ struct App {
     clicked: Option<Arc<matterless_view::toast::Clicked>>,
     /// The team listed, when teams are listed one at a time.
     team: Option<String>,
+    /// Each team's slash commands, fetched the first time `/` is typed there.
+    commands: std::collections::HashMap<String, Vec<matterless_core::model::SlashCommand>>,
     /// Each thread marked read, its newest reply then, and when. Not marked
     /// again for the same reply until `THREAD_READ_HELD` has passed: a server
     /// still counting it unread answered every mark with "unread", which
@@ -1081,6 +1083,7 @@ impl App {
             session: None,
             clicked: None,
             team: None,
+            commands: std::collections::HashMap::new(),
             thread_reads: Default::default(),
             switcher: matterless_view::switcher::Switcher::default(),
             search: matterless_view::search::Search::default(),
@@ -2056,6 +2059,18 @@ impl App {
                         None,
                     );
                 }
+            }
+            Update::Commands { team_id, commands } => {
+                self.commands.insert(team_id, commands);
+                self.offer_names();
+                self.redraw();
+            }
+            Update::Goto { href } => {
+                let href = match href.starts_with('/') {
+                    true => format!("{}{href}", self.server.trim_end_matches('/')),
+                    false => href,
+                };
+                self.press(matterless_layout::row::Press::Link(href), None);
             }
             Update::NoPreview { href } => {
                 if href.is_empty() {
@@ -5879,6 +5894,19 @@ impl App {
     /// that waits for a round trip before showing what you typed feels broken
     /// on any connection worse than a good one.
     fn post_message(&mut self, channel_id: &str, root_id: &str, message: String) {
+        // Run by the server rather than posted, as every client does.
+        if let Some(team_id) = self.command_in(channel_id, &message) {
+            println!("running a slash command in {channel_id}");
+            if let Some(link) = self.link.as_ref() {
+                link.send(matterless_view::live::Ask::Command {
+                    channel_id: channel_id.to_string(),
+                    team_id,
+                    root_id: root_id.to_string(),
+                    command: message,
+                });
+            }
+            return;
+        }
         // Taken before anything is sent: whatever was pasted into this
         // conversation goes with this message and with no other, and a send
         // that fails carries them on its retry rather than losing them.
@@ -7967,6 +7995,12 @@ impl App {
             Which::Editing => &self.edit.box_of,
             Which::Search => &self.search.query,
         };
+        if matches!(which, Which::Channel | Which::Thread)
+            && let Some(said) = box_of.being_commanded()
+        {
+            self.offer_commands(which, typed_in, said);
+            return;
+        }
         // A query names a person after `from:` and a channel after `in:`,
         // and the store knows every one it can match.
         let named = match which {
@@ -8084,6 +8118,101 @@ impl App {
             Which::Search => box_of.typed_from(typed_in, said.len()),
             _ => box_of.named_from(typed_in, sigil, &said),
         };
+    }
+
+    /// The team a message written in this channel belongs to: its own, or
+    /// for a direct message, the one listed or any.
+    fn team_writing_in(&self, channel_id: &str) -> Option<String> {
+        let store = self.store.as_ref()?;
+        store
+            .channel(channel_id)
+            .ok()
+            .flatten()
+            .map(|channel| channel.team_id)
+            .filter(|team| !team.is_empty())
+            .or_else(|| self.team.clone())
+            .or_else(|| {
+                store
+                    .teams()
+                    .ok()
+                    .and_then(|teams| teams.into_iter().next())
+                    .map(|team| team.id)
+            })
+    }
+
+    /// The channel a box writes to.
+    fn writing_in(&self, which: Which) -> Option<String> {
+        match which {
+            Which::Thread => self.thread_in.clone(),
+            _ => self.sidebar.selected.clone(),
+        }
+    }
+
+    /// Offers the team's slash commands that start with what was typed.
+    fn offer_commands(&mut self, which: Which, typed_in: Rect, said: String) {
+        let Some(team) = self
+            .writing_in(which)
+            .and_then(|channel| self.team_writing_in(&channel))
+        else {
+            self.naming.hide();
+            return;
+        };
+        let Some(commands) = self.commands.get(&team) else {
+            if self.asked.insert(format!("commands/{team}"))
+                && let Some(link) = self.link.as_ref()
+            {
+                link.send(matterless_view::live::Ask::Commands { team_id: team });
+            }
+            self.naming.hide();
+            return;
+        };
+        let typed = said.to_lowercase();
+        let mut found: Vec<matterless_view::offer::Suggestion> = commands
+            .iter()
+            .filter(|command| command.trigger.to_lowercase().starts_with(&typed))
+            .map(|command| matterless_view::offer::Suggestion {
+                insert: command.trigger.clone(),
+                label: format!("/{} {}", command.trigger, command.auto_complete_hint)
+                    .trim_end()
+                    .to_string(),
+                aside: command.auto_complete_desc.clone(),
+                face: None,
+                picture: None,
+            })
+            .collect();
+        found.sort_by(|one, other| one.insert.cmp(&other.insert));
+        found.dedup_by(|one, other| one.insert == other.insert);
+        if found.is_empty() {
+            self.naming.hide();
+            return;
+        }
+        let sigil = matterless_view::offer::COMMANDS;
+        self.naming.show(sigil, &said, found);
+        self.naming_for = self.input.focus().map(str::to_string);
+        self.naming.below = false;
+        let box_of = match which {
+            Which::Thread => &self.thread_composer,
+            _ => &self.composer,
+        };
+        self.naming.from = box_of.named_from(typed_in, sigil, &said);
+    }
+
+    /// The command a message runs, when it opens with one the team has.
+    ///
+    /// Only a known one, so a message that starts with a path is a message.
+    /// Before the team's list has arrived, any word: the server knows.
+    fn command_in(&self, channel_id: &str, message: &str) -> Option<String> {
+        let trigger = message.strip_prefix('/')?.split_whitespace().next()?;
+        let team = self.team_writing_in(channel_id)?;
+        let known = match self.commands.get(&team) {
+            Some(commands) => commands
+                .iter()
+                .any(|command| command.trigger.eq_ignore_ascii_case(trigger)),
+            None => trigger
+                .chars()
+                .all(|c| c.is_alphanumeric() || c == '_' || c == '-'),
+        };
+        known.then_some(team)
     }
 
     /// Answers the offer, and takes the keys it used off the box.
@@ -13341,6 +13470,111 @@ mod tests {
             app.followed.chosen().map(|row| row.root_id.as_str()),
             Some("r2"),
             "the highlight stayed on the row, not the thread"
+        );
+    }
+
+    /// A slash command is offered as it is typed, completed from the list,
+    /// and run by the server rather than posted. A path is still a message.
+    #[test]
+    fn a_slash_command_is_offered_and_run() {
+        use super::{Key, UiEvent, composer};
+        use matterless_view::live::{Ask, Update};
+        let store = matterless_store::Store::open_in_memory().expect("a store");
+        let team: matterless_core::model::Team = serde_json::from_value(serde_json::json!({
+            "id": "t1", "name": "town", "display_name": "Town"
+        }))
+        .expect("a team");
+        store.upsert_teams(&[team]).expect("stored");
+        let channel: matterless_core::model::Channel = serde_json::from_value(serde_json::json!({
+            "id": "c2", "team_id": "t1", "type": "O", "name": "dev",
+            "display_name": "dev", "total_msg_count": 0, "total_msg_count_root": 0,
+            "last_post_at": 0, "delete_at": 0
+        }))
+        .expect("a channel");
+        store.upsert_channels(&[channel]).expect("stored");
+        let mut app = App::over(
+            Some(std::sync::Arc::new(store)),
+            "me".to_string(),
+            Some("c2".to_string()),
+        );
+        app.relayout();
+        app.sidebar.selected = Some("c2".to_string());
+        app.open_channel("c2");
+        app.relayout();
+        let (link, mut asked) = matterless_view::live::unconnected();
+        app.link = Some(link);
+        app.input.focus_on(composer::NAME);
+        let enter = |app: &mut App| {
+            app.input.apply(
+                UiEvent::Key {
+                    key: Key::Enter,
+                    down: true,
+                },
+                &[],
+            );
+            app.react();
+            app.input.spent_keys();
+        };
+        let mut drain = || {
+            let mut all = Vec::new();
+            while let Ok(ask) = asked.try_recv() {
+                all.push(ask);
+            }
+            all
+        };
+
+        typed(&mut app, "/");
+        assert!(
+            drain()
+                .iter()
+                .any(|ask| matches!(ask, Ask::Commands { team_id } if team_id == "t1")),
+            "the team's commands were not asked for"
+        );
+        let command = |trigger: &str, hint: &str| matterless_core::model::SlashCommand {
+            trigger: trigger.to_string(),
+            auto_complete_hint: hint.to_string(),
+            auto_complete_desc: format!("does {trigger}"),
+        };
+        app.apply(Update::Commands {
+            team_id: "t1".to_string(),
+            commands: vec![command("away", ""), command("meet", "[topic]")],
+        });
+        assert!(app.naming.open(), "nothing offered for a bare slash");
+        typed(&mut app, "me");
+        assert_eq!(
+            app.naming
+                .found
+                .iter()
+                .map(|one| one.insert.as_str())
+                .collect::<Vec<_>>(),
+            ["meet"]
+        );
+        enter(&mut app);
+        assert_eq!(app.composer.text(), "/meet ");
+        typed(&mut app, "standup");
+        enter(&mut app);
+        let sent = drain();
+        assert!(
+            sent.iter().any(|ask| matches!(ask,
+                Ask::Command { channel_id, team_id, root_id, command }
+                    if channel_id == "c2" && team_id == "t1" && root_id.is_empty()
+                        && command == "/meet standup")),
+            "the command was not run: {sent:?}"
+        );
+        assert!(
+            !sent.iter().any(|ask| matches!(ask, Ask::Send { .. })),
+            "the command was posted as a message"
+        );
+        assert_eq!(app.composer.text(), "");
+
+        typed(&mut app, "/home/me is a path");
+        enter(&mut app);
+        let sent = drain();
+        assert!(
+            sent.iter().any(
+                |ask| matches!(ask, Ask::Send { message, .. } if message == "/home/me is a path")
+            ),
+            "a path was not posted: {sent:?}"
         );
     }
 

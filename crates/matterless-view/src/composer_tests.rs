@@ -301,6 +301,26 @@ fn the_box_leaves_a_band_of_ground_above_itself() {
     );
 }
 
+/// A slash command is the first word of a message and nothing else: a path
+/// is not one, nor a slash later in the line, nor the command's arguments.
+#[test]
+fn a_command_is_only_the_first_word() {
+    let mut fonts = Fonts::new();
+    let commanded = |typed: &str, fonts: &mut Fonts| {
+        let mut composer = Composer::new(NAME);
+        composer.lay_out(fonts, panel().width);
+        composer.fill(typed, fonts);
+        composer.lay_out(fonts, panel().width);
+        composer.being_commanded()
+    };
+    assert_eq!(commanded("/", &mut fonts), Some(String::new()));
+    assert_eq!(commanded("/me", &mut fonts), Some("me".to_string()));
+    assert_eq!(commanded("/meet now", &mut fonts), None);
+    assert_eq!(commanded("/home/me", &mut fonts), None);
+    assert_eq!(commanded("see /me", &mut fonts), None);
+    assert_eq!(commanded("me", &mut fonts), None);
+}
+
 /// What counts as a name being typed, and what does not.
 ///
 /// The awkward half of offering people when somebody types `@` is knowing

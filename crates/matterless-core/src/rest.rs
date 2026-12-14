@@ -945,6 +945,33 @@ impl RestClient {
         Ok(())
     }
 
+    /// The slash commands this team offers, built-in, plugin and custom.
+    pub async fn slash_commands(&self, team_id: &str) -> Result<Vec<SlashCommand>> {
+        self.get(&format!("/teams/{team_id}/commands/autocomplete"))
+            .await
+    }
+
+    /// Runs a slash command where it was typed.
+    pub async fn execute_command(
+        &self,
+        channel_id: &str,
+        team_id: &str,
+        root_id: &str,
+        command: &str,
+    ) -> Result<CommandResponse> {
+        self.post_json(
+            "/commands/execute",
+            &serde_json::json!({
+                "channel_id": channel_id,
+                "team_id": team_id,
+                "root_id": root_id,
+                "parent_id": root_id,
+                "command": command,
+            }),
+        )
+        .await
+    }
+
     /// Answers a dialog an integration opened.
     pub async fn submit_dialog(&self, answer: &serde_json::Value) -> Result<()> {
         let response = self

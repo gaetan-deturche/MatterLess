@@ -601,6 +601,23 @@ impl Composer {
         Some((sigil, before[at + sigil.len_utf8()..].to_string()))
     }
 
+    /// The slash command being typed: what follows a `/` that opens the
+    /// message, while the caret is still in that first word.
+    pub fn being_commanded(&self) -> Option<String> {
+        let cursor = self.editor.cursor();
+        if cursor.line != 0 {
+            return None;
+        }
+        let line = self
+            .editor
+            .with_buffer(|buffer| buffer.lines.first().map(|line| line.text().to_string()))?;
+        let typed = line.get(..cursor.index)?.strip_prefix('/')?;
+        if typed.contains(|c: char| c.is_whitespace() || c == '/') {
+            return None;
+        }
+        Some(typed.to_string())
+    }
+
     /// Where the run `being_named` answered about begins, across the window:
     /// the left of its sigil, which is where the list of what it could mean
     /// hangs. The caret when the sigil's glyph cannot be found.

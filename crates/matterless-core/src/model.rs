@@ -657,6 +657,28 @@ pub struct FileUploadResponse {
     pub client_ids: Vec<String>,
 }
 
+/// A slash command the server runs, as the team's autocomplete list gives it.
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
+pub struct SlashCommand {
+    #[serde(default)]
+    pub trigger: String,
+    #[serde(default)]
+    pub auto_complete_desc: String,
+    #[serde(default)]
+    pub auto_complete_hint: String,
+}
+
+/// What running one answered. Ephemeral text also arrives over the socket.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct CommandResponse {
+    #[serde(default)]
+    pub response_type: String,
+    #[serde(default)]
+    pub text: String,
+    #[serde(default)]
+    pub goto_location: String,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct NewPost<'a> {
     pub channel_id: &'a str,
