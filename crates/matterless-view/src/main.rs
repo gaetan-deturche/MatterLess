@@ -4719,6 +4719,45 @@ impl App {
         });
     }
 
+    /// The picture showing, as large as it was sent, once it is zoomed past
+    /// the copy fitted to the window.
+    fn sharpen(&mut self, one: &matterless_view::viewer::Looking) {
+        /// As large as a texture is worth: past this a picture is a poster.
+        const SHARP: (u32, u32) = (8192, 8192);
+        // The original already, and smaller than the window: never shrunk.
+        if (one.original || one.linked)
+            && self
+                .viewer
+                .size()
+                .is_some_and(|(width, height)| width < self.pixels.0 && height < self.pixels.1)
+        {
+            return;
+        }
+        // The original, not the server's preview: that is cut down to a
+        // screen's width, which is what zooming is trying to see past.
+        println!("fetching {} sharper, zoomed in", one.file_id);
+        if let Some((width, height, rgba)) = self.remembered.get(&one.file_id, SHARP)
+            && let Some(view) = self.view.as_mut()
+        {
+            view.show(width, height, rgba);
+            self.viewer.arrived(&one.file_id, (width, height));
+            return;
+        }
+        if let Some(shelf) = self.shelf.as_ref()
+            && shelf.look(one.file_id.clone(), true, one.linked, SHARP)
+        {
+            return;
+        }
+        if let Some(link) = self.link.as_ref() {
+            link.send(matterless_view::live::Ask::Look {
+                file_id: one.file_id.clone(),
+                original: true,
+                linked: one.linked,
+                within: SHARP,
+            });
+        }
+    }
+
     /// A page of a PDF, at the size this window can draw: from memory when it
     /// was shown before, rendered when it was not.
     fn fetch_sheet(&mut self, file_id: &str, page: usize) {
@@ -8589,6 +8628,10 @@ impl App {
             let mut input = std::mem::take(&mut self.input);
             let did = self.viewer.react(&input, window);
             match did {
+                Some(matterless_view::viewer::Did::Sharpen(one)) => {
+                    self.sharpen(&one);
+                    self.redraw();
+                }
                 Some(matterless_view::viewer::Did::Close) => {
                     self.viewer.hide();
                     self.looked_moving = Default::default();

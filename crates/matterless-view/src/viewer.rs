@@ -55,6 +55,11 @@ const PADDING: f32 = 12.0;
 const SAID_TOP: f32 = 16.0;
 const SAID_WIDTH: f32 = 880.0;
 const SAID_LINES: f32 = 4.0;
+/// How far a picture can be zoomed past fitting the window.
+const MOST_ZOOM: f32 = 16.0;
+/// How much one notch of the wheel zooms: a notch is sixty pixels of turn.
+const NOTCH_ZOOM: f32 = 1.25;
+const NOTCH: f32 = 60.0;
 
 /// The message the attachments came with, shown above them: what is looked at
 /// was said in a conversation, and the one dimmed behind is too faint to read.
@@ -255,6 +260,8 @@ pub enum Did {
     Go(String),
     /// Play the sound this loud from now on.
     Loudness(Loudness),
+    /// Zoomed past the copy fitted to the window: fetch this one sharper.
+    Sharpen(Looking),
 }
 
 /// How loud a video plays: the same for the next one, and kept for the next
@@ -421,6 +428,14 @@ pub struct Viewer {
     said: Option<Said>,
     /// How loud videos play.
     pub loudness: Loudness,
+    /// How far the picture is zoomed past fitting, one being fitted, and
+    /// where its centre sits from the middle of its room.
+    zoom: f32,
+    pan: (f32, f32),
+    /// Where the pointer was last frame while the picture is dragged.
+    dragged: Option<(f32, f32)>,
+    /// A sharper copy has been asked for the picture showing.
+    sharpened: bool,
 }
 
 impl Viewer {
@@ -501,7 +516,73 @@ impl Viewer {
         self.source = false;
         self.sheet = 0;
         self.said = None;
+        self.unzoom();
         self.shown.get(at).cloned()
+    }
+
+    /// Back to fitting the window.
+    fn unzoom(&mut self) {
+        self.zoom = 1.0;
+        self.pan = (0.0, 0.0);
+        self.dragged = None;
+        self.sharpened = false;
+    }
+
+    /// Whether what is showing is a picture that can be zoomed into.
+    fn zoomable(&self) -> bool {
+        self.current()
+            .is_some_and(|one| !one.video && !one.text && !one.pdf && one.youtube.is_none())
+    }
+
+    /// How far it is zoomed, one being fitted to the window.
+    pub fn zoom(&self) -> f32 {
+        self.zoom
+    }
+
+    /// The size of the copy showing, once it has arrived.
+    pub fn size(&self) -> Option<(u32, u32)> {
+        self.size
+    }
+
+    /// Zooms by `by` about the point `at`, which stays under the pointer.
+    fn zoom_about(&mut self, by: f32, at: (f32, f32), window: Rect) -> Option<Did> {
+        if !self.zoomable() || self.size.is_none() {
+            return None;
+        }
+        let was = self.zoom.max(1.0);
+        self.zoom = (self.zoom * by).clamp(1.0, MOST_ZOOM);
+        let room = self.room(window);
+        let middle = (room.x + room.width / 2.0, room.y + room.height / 2.0);
+        let centre = (middle.0 + self.pan.0, middle.1 + self.pan.1);
+        let grown = self.zoom / was;
+        let moved = (
+            at.0 + (centre.0 - at.0) * grown,
+            at.1 + (centre.1 - at.1) * grown,
+        );
+        self.pan = (moved.0 - middle.0, moved.1 - middle.1);
+        self.hold_pan(window);
+        if self.zoom > 1.0 && !self.sharpened && !self.plays() {
+            self.sharpened = true;
+            return self.current().cloned().map(Did::Sharpen);
+        }
+        None
+    }
+
+    /// Keeps a zoomed picture over its room: never dragged past an edge to
+    /// show nothing, and centred along a side it does not fill.
+    fn hold_pan(&mut self, window: Rect) {
+        let (Some(fitted), room) = (self.fitted_rect(window), self.room(window)) else {
+            return;
+        };
+        let (wide, tall) = (fitted.width * self.zoom, fitted.height * self.zoom);
+        let most = (
+            ((wide - room.width) / 2.0).max(0.0),
+            ((tall - room.height) / 2.0).max(0.0),
+        );
+        self.pan = (
+            self.pan.0.clamp(-most.0, most.0),
+            self.pan.1.clamp(-most.1, most.1),
+        );
     }
 
     /// The message it was opened from, shown above what it holds. Its words
@@ -885,16 +966,36 @@ impl Viewer {
         self.failed.clear();
         self.scroll = 0.0;
         self.sheet = 0;
+        self.unzoom();
         self.current().cloned()
     }
 
     /// Where the picture is drawn: the window less its margins, with the
     /// picture's own shape kept.
     ///
-    /// Never enlarged. A small picture opened full size and blown up is worse
-    /// than the same picture at its own size, and the reader opened it to see
-    /// it rather than to see it bigger than it is.
+    /// Never enlarged until the reader zooms. A small picture opened full size
+    /// and blown up is worse than the same picture at its own size, and the
+    /// reader opened it to see it rather than to see it bigger than it is.
+    ///
+    /// Zoomed, it is larger than its room, and drawn cut to it.
     pub fn picture_rect(&self, window: Rect) -> Option<Rect> {
+        let fitted = self.fitted_rect(window)?;
+        if self.zoom <= 1.0 {
+            return Some(fitted);
+        }
+        let room = self.room(window);
+        let (wide, tall) = (fitted.width * self.zoom, fitted.height * self.zoom);
+        let middle = (room.x + room.width / 2.0, room.y + room.height / 2.0);
+        Some(Rect::new(
+            middle.0 + self.pan.0 - wide / 2.0,
+            middle.1 + self.pan.1 - tall / 2.0,
+            wide,
+            tall,
+        ))
+    }
+
+    /// Where the picture is drawn when it is fitted to the window.
+    fn fitted_rect(&self, window: Rect) -> Option<Rect> {
         let (width, height) = self.size?;
         let room = self.room(window);
         let scale = (room.width / width as f32)
@@ -997,6 +1098,17 @@ impl Viewer {
         // The picture itself catches its own press, so clicking what you are
         // looking at does not shut it.
         if let Some(picture) = self.picture_rect(window) {
+            // Only where it shows: zoomed, it runs past its room.
+            let room = self.room(window);
+            let picture = match self.zoom > 1.0 {
+                true => {
+                    let (left, top) = (picture.x.max(room.x), picture.y.max(room.y));
+                    let right = picture.right().min(room.right());
+                    let bottom = picture.bottom().min(room.bottom());
+                    Rect::new(left, top, (right - left).max(0.0), (bottom - top).max(0.0))
+                }
+                false => picture,
+            };
             placed.push(named.at("picture", picture, 31));
         }
         if self.reading().is_some() {
@@ -1121,6 +1233,40 @@ impl Viewer {
                 if input.struck(key) {
                     return self.turn(to);
                 }
+            }
+        }
+        // A picture zooms: the wheel about the pointer, the keys about the
+        // middle, and a drag moves it while it is bigger than its room.
+        if self.zoomable() {
+            if let Some((_, y)) =
+                input.wheel_over(&self.boxes(window), |name| name.starts_with(NAME))
+                && let Some(at) = input.pointer_at()
+            {
+                return self.zoom_about(NOTCH_ZOOM.powf(y / NOTCH), at, window);
+            }
+            let room = self.room(window);
+            let middle = (room.x + room.width / 2.0, room.y + room.height / 2.0);
+            if input.struck(Key::Char('+')) || input.struck(Key::Char('=')) {
+                return self.zoom_about(NOTCH_ZOOM, middle, window);
+            }
+            if input.struck(Key::Char('-')) {
+                return self.zoom_about(1.0 / NOTCH_ZOOM, middle, window);
+            }
+            if input.struck(Key::Char('0')) {
+                self.zoom = 1.0;
+                self.pan = (0.0, 0.0);
+                return None;
+            }
+            let held = input.pressed() == Some(named().of("picture").as_str()) && self.zoom > 1.0;
+            match (held, input.pointer_at()) {
+                (true, Some(at)) => {
+                    if let Some(was) = self.dragged {
+                        self.pan = (self.pan.0 + at.0 - was.0, self.pan.1 + at.1 - was.1);
+                        self.hold_pan(window);
+                    }
+                    self.dragged = Some(at);
+                }
+                _ => self.dragged = None,
             }
         }
         if input.struck(Key::Left) {
@@ -1273,6 +1419,18 @@ impl Viewer {
             // this rect, and black is what shows while it loads.
             (Some(at), _) if youtube => {
                 scene.fill(at.x, at.y, at.width, at.height, [0, 0, 0, 255]);
+            }
+            // Zoomed: cut to its room, and no edge, since it has none there.
+            (Some(at), _) if self.zoom > 1.0 => {
+                let room = self.room(window);
+                scene.clip_to(room.x, room.y, room.width, room.height);
+                scene.extend([matterless_paint::Piece::Shown {
+                    x: at.x,
+                    y: at.y,
+                    width: at.width,
+                    height: at.height,
+                }]);
+                scene.clip_to(window.x, window.y, window.width, window.height);
             }
             (Some(at), _) => {
                 scene.extend([matterless_paint::Piece::Shown {
@@ -1658,6 +1816,196 @@ mod tests {
 
     fn window() -> Rect {
         Rect::new(0.0, 0.0, 1000.0, 700.0)
+    }
+
+    /// A frame's input: the pointer here, and whatever else happened.
+    fn frame(viewer: &Viewer, at: (f32, f32), events: &[matterless_ui::input::Event]) -> Input {
+        let placed = viewer.boxes(window());
+        let mut input = Input::default();
+        input.apply(
+            matterless_ui::input::Event::PointerMoved { x: at.0, y: at.1 },
+            &placed,
+        );
+        for event in events {
+            input.apply(event.clone(), &placed);
+        }
+        input
+    }
+
+    /// The wheel zooms a picture about the pointer: the spot under it stays
+    /// under it. The first zoom asks for a sharper copy, and only the first.
+    #[test]
+    fn the_wheel_zooms_about_the_pointer() {
+        use matterless_ui::input::Event;
+        let mut viewer = Viewer::default();
+        viewer.show(three(), "f0");
+        viewer.arrived("f0", (4000, 3000));
+        let fitted = viewer.picture_rect(window()).expect("a picture");
+        let at = (
+            fitted.x + fitted.width * 0.45,
+            fitted.y + fitted.height * 0.7,
+        );
+        let spot = |picture: Rect| {
+            (
+                (at.0 - picture.x) / picture.width,
+                (at.1 - picture.y) / picture.height,
+            )
+        };
+        let before = spot(fitted);
+
+        let did = viewer.react(
+            &frame(&viewer, at, &[Event::Wheel { x: 0.0, y: NOTCH }]),
+            window(),
+        );
+        assert!(
+            matches!(did, Some(Did::Sharpen(ref one)) if one.file_id == "f0"),
+            "{did:?}"
+        );
+        assert!((viewer.zoom() - NOTCH_ZOOM).abs() < 0.001);
+        let zoomed = viewer.picture_rect(window()).expect("a picture");
+        assert!(zoomed.width > fitted.width);
+        let after = spot(zoomed);
+        assert!(
+            (before.0 - after.0).abs() < 0.001 && (before.1 - after.1).abs() < 0.001,
+            "the spot moved from {before:?} to {after:?}"
+        );
+
+        let did = viewer.react(
+            &frame(&viewer, at, &[Event::Wheel { x: 0.0, y: NOTCH }]),
+            window(),
+        );
+        assert_eq!(did, None, "a sharper copy was asked for twice");
+
+        // Never smaller than fitted.
+        viewer.react(
+            &frame(
+                &viewer,
+                at,
+                &[Event::Wheel {
+                    x: 0.0,
+                    y: -NOTCH * 20.0,
+                }],
+            ),
+            window(),
+        );
+        assert_eq!(viewer.zoom(), 1.0);
+        assert_eq!(viewer.picture_rect(window()), Some(fitted));
+    }
+
+    /// Dragged while zoomed, the picture moves under the hand but never far
+    /// enough to show nothing along a side it fills.
+    #[test]
+    fn a_zoomed_picture_is_dragged_but_kept_over_its_room() {
+        use matterless_ui::input::Event;
+        let mut viewer = Viewer::default();
+        viewer.show(three(), "f0");
+        viewer.arrived("f0", (4000, 3000));
+        let room = viewer.room(window());
+        let middle = (room.x + room.width / 2.0, room.y + room.height / 2.0);
+        for _ in 0..8 {
+            viewer.react(
+                &frame(
+                    &viewer,
+                    middle,
+                    &[Event::Key {
+                        key: Key::Char('+'),
+                        down: true,
+                    }],
+                ),
+                window(),
+            );
+        }
+        let zoomed = viewer.picture_rect(window()).expect("a picture");
+
+        let mut input = frame(&viewer, middle, &[Event::PointerPressed]);
+        viewer.react(&input, window());
+        input.apply(
+            Event::PointerMoved {
+                x: middle.0 + 40.0,
+                y: middle.1 + 25.0,
+            },
+            &viewer.boxes(window()),
+        );
+        viewer.react(&input, window());
+        let moved = viewer.picture_rect(window()).expect("a picture");
+        assert!(
+            (moved.x - zoomed.x - 40.0).abs() < 0.01 && (moved.y - zoomed.y - 25.0).abs() < 0.01
+        );
+
+        input.apply(
+            Event::PointerMoved {
+                x: middle.0 + 5000.0,
+                y: middle.1 + 5000.0,
+            },
+            &viewer.boxes(window()),
+        );
+        viewer.react(&input, window());
+        let held = viewer.picture_rect(window()).expect("a picture");
+        assert!(
+            held.x <= room.x + 0.01 && held.y <= room.y + 0.01,
+            "{held:?} left a gap in {room:?}"
+        );
+        assert!(held.right() >= room.right() - 0.01 && held.bottom() >= room.bottom() - 0.01);
+
+        // Zero puts it back, and so does stepping to the next one.
+        viewer.react(
+            &frame(
+                &viewer,
+                middle,
+                &[Event::Key {
+                    key: Key::Char('0'),
+                    down: true,
+                }],
+            ),
+            window(),
+        );
+        assert_eq!(viewer.zoom(), 1.0);
+        viewer.react(
+            &frame(
+                &viewer,
+                middle,
+                &[Event::Key {
+                    key: Key::Char('+'),
+                    down: true,
+                }],
+            ),
+            window(),
+        );
+        viewer.react(
+            &frame(
+                &viewer,
+                middle,
+                &[Event::Key {
+                    key: Key::Right,
+                    down: true,
+                }],
+            ),
+            window(),
+        );
+        assert_eq!(viewer.zoom(), 1.0);
+    }
+
+    /// Only a picture zooms: the wheel still turns a PDF's pages.
+    #[test]
+    fn only_a_picture_zooms() {
+        use matterless_ui::input::Event;
+        let mut viewer = Viewer::default();
+        let pdf = vec![Looking {
+            pdf: true,
+            ..three()[0].clone()
+        }];
+        viewer.show(pdf, "f0");
+        viewer.arrived("f0", (800, 1100));
+        let room = viewer.room(window());
+        viewer.react(
+            &frame(
+                &viewer,
+                (room.x + 10.0, room.y + 10.0),
+                &[Event::Wheel { x: 0.0, y: NOTCH }],
+            ),
+            window(),
+        );
+        assert_eq!(viewer.zoom(), 1.0);
     }
 
     /// The message the pictures came with sits above them, takes its room from
