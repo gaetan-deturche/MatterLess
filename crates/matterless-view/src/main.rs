@@ -6584,7 +6584,24 @@ impl App {
                         }
                         _ => None,
                     })
+                    // A reply in the thread pane is no row of the channel's.
+                    .or_else(|| {
+                        let held = self.store.as_ref()?.post(&post_id).ok().flatten()?;
+                        Some(match held.root_id.is_empty() {
+                            true => held.id,
+                            false => held.root_id,
+                        })
+                    })
                     .unwrap_or(post_id);
+                // Already open beside: replying is writing in its box, not
+                // closing it, which is what opening it again does.
+                if self.open_root().as_deref() == Some(root.as_str())
+                    && self.thread_rect().is_some()
+                {
+                    self.input.focus_on(THREAD_COMPOSER);
+                    self.redraw();
+                    return;
+                }
                 self.open_thread(&root);
             }
             Action::Edit => {
@@ -13946,6 +13963,26 @@ mod tests {
             typed(&mut app, "next");
             assert_eq!(app.composer.text(), "next", "thread beside: {beside}");
             assert_eq!(app.thread_composer.text(), "");
+        }
+    }
+
+    /// Reply on a message of the thread open beside the channel writes in
+    /// its box: it closed the thread, as opening an open thread does.
+    #[test]
+    fn reply_on_a_message_in_the_open_thread_keeps_it_open() {
+        use matterless_view::actions::Action;
+        let mut app = window_with_two_threads();
+        app.open_thread("root-a");
+        app.relayout();
+        app.input.focus_on(super::composer::NAME);
+        for post_id in ["mine", "root-a"] {
+            app.act(Action::Thread, post_id.to_string(), false);
+            assert_eq!(
+                app.open_root().as_deref(),
+                Some("root-a"),
+                "replying on {post_id}"
+            );
+            assert_eq!(app.input.focus(), Some(super::THREAD_COMPOSER));
         }
     }
 
