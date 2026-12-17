@@ -957,6 +957,27 @@ fn only_the_readers_own_membership_changes_count() {
     }
 }
 
+/// Joining a team is a membership pull; somebody else leaving one is not.
+#[test]
+fn only_the_readers_own_team_changes_count() {
+    let engine = engine();
+    let context = SyncContext::new(me(), ThreadMode::Flat);
+    let someone = Event::TeamMembershipChanged {
+        team_id: "t1".into(),
+        user_id: "someone".into(),
+    };
+    assert!(engine.apply_event(&someone, &context).unwrap().is_empty());
+    let mine = Event::TeamMembershipChanged {
+        team_id: "t1".into(),
+        user_id: "me".into(),
+    };
+    let deltas = engine.apply_event(&mine, &context).unwrap();
+    assert!(
+        matches!(deltas.as_slice(), [Delta::TeamsChanged { team_id }] if team_id == "t1"),
+        "{deltas:?}"
+    );
+}
+
 /// A message deleted before it was read is no longer something to read. The
 /// server keeps counting it, so the channel stayed unread with nothing in it.
 #[test]

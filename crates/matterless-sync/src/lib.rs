@@ -138,6 +138,11 @@ pub enum Delta {
     MembershipChanged {
         channel_id: String,
     },
+    /// The reader was added to a team or left one, so the caller asks the
+    /// server for the teams again.
+    TeamsChanged {
+        team_id: String,
+    },
     /// A channel's name, purpose or header changed, and the store has it.
     ChannelChanged {
         channel_id: String,
@@ -551,6 +556,14 @@ impl SyncEngine {
                 }
                 Ok(vec![Delta::MembershipChanged {
                     channel_id: channel_id.clone(),
+                }])
+            }
+            Event::TeamMembershipChanged { team_id, user_id } => {
+                if team_id.is_empty() || !(user_id.is_empty() || *user_id == context.me.id) {
+                    return Ok(Vec::new());
+                }
+                Ok(vec![Delta::TeamsChanged {
+                    team_id: team_id.clone(),
                 }])
             }
             Event::ThreadReadChanged {

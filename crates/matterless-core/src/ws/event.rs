@@ -138,6 +138,11 @@ pub enum Event {
         channel_id: String,
         user_id: String,
     },
+    /// Somebody was added to a team or left one; `user_id` names who.
+    TeamMembershipChanged {
+        team_id: String,
+        user_id: String,
+    },
     /// A channel was edited: its name, purpose or header.
     ChannelUpdated {
         channel: Box<Channel>,
@@ -186,6 +191,7 @@ impl Event {
             Event::PreferencesChanged { .. } => "preferences_changed",
             Event::SidebarCategoriesUpdated { .. } => "sidebar_category_updated",
             Event::MembershipChanged { .. } => "membership_changed",
+            Event::TeamMembershipChanged { .. } => "team_membership_changed",
             Event::ChannelUpdated { .. } => "channel_updated",
             Event::EmojiAdded { .. } => "emoji_added",
             Event::UserUpdated { .. } => "user_updated",
@@ -429,6 +435,12 @@ pub fn parse(envelope: &Envelope) -> Result<Option<Event>> {
         "user_removed" => Event::MembershipChanged {
             channel_id: string_field(data, "channel_id"),
             user_id: String::new(),
+        },
+        // Sent to the reader alone when they are added to a team, and to the
+        // whole team when somebody leaves it.
+        "added_to_team" | "leave_team" => Event::TeamMembershipChanged {
+            team_id: string_field(data, "team_id"),
+            user_id: string_field(data, "user_id"),
         },
         "direct_added" | "group_added" => Event::MembershipChanged {
             channel_id: broadcast_channel,
@@ -724,6 +736,26 @@ mod thread_event_tests {
             panic!("user_removed was not understood");
         };
         assert_eq!((channel_id.as_str(), user_id.as_str()), ("chan2", ""));
+    }
+
+    /// Being added to a team was dropped as an unknown event, so a team joined
+    /// while the window ran never reached the rail.
+    #[test]
+    fn team_membership_events_name_the_team() {
+        for (name, broadcast) in [
+            ("added_to_team", r#"{"user_id":"me"}"#),
+            ("leave_team", r#"{"team_id":"t1"}"#),
+        ] {
+            let frame = format!(
+                r#"{{"event":"{name}","data":{{"team_id":"t1","user_id":"me"}},"broadcast":{broadcast},"seq":5}}"#
+            );
+            let envelope: Envelope = serde_json::from_str(&frame).unwrap();
+            let Some(Event::TeamMembershipChanged { team_id, user_id }) = parse(&envelope).unwrap()
+            else {
+                panic!("{name} was not understood");
+            };
+            assert_eq!((team_id.as_str(), user_id.as_str()), ("t1", "me"));
+        }
     }
 
     #[test]

@@ -271,6 +271,39 @@ impl Store {
         Ok(())
     }
 
+    /// Forgets every team not in `kept`, with its channels and its sidebar: the
+    /// reader left it. Direct and group conversations belong to no team and
+    /// stay. Returns the teams forgotten.
+    pub fn forget_teams_except(&self, kept: &[String]) -> Result<Vec<String>> {
+        let gone: Vec<String> = self
+            .teams()?
+            .into_iter()
+            .map(|team| team.id)
+            .filter(|id| !id.is_empty() && !kept.contains(id))
+            .collect();
+        for team_id in &gone {
+            let channels: Vec<String> = {
+                let connection = self.lock();
+                let mut statement =
+                    connection.prepare("SELECT id FROM channels WHERE team_id = ?1")?;
+                statement
+                    .query_map(params![team_id], |row| row.get(0))?
+                    .collect::<std::result::Result<_, _>>()?
+            };
+            for channel_id in &channels {
+                self.forget_channel(channel_id)?;
+                self.lock().execute(
+                    "DELETE FROM threads WHERE channel_id = ?1",
+                    params![channel_id],
+                )?;
+            }
+            self.upsert_sidebar(team_id, &[])?;
+            self.lock()
+                .execute("DELETE FROM teams WHERE id = ?1", params![team_id])?;
+        }
+        Ok(gone)
+    }
+
     /// Every team held locally, for naming the groups a sidebar shows.
     ///
     /// The counterpart to `upsert_teams`, which had no reader: a shell with no

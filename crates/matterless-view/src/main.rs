@@ -2133,6 +2133,25 @@ impl App {
                 if self.left_the_sample() {
                     return;
                 }
+                // The open channel went with a team the reader left.
+                if let Some(open) = self.sidebar.selected.clone()
+                    && self
+                        .preview
+                        .as_ref()
+                        .is_none_or(|channel| channel.id != open)
+                    && self
+                        .store
+                        .as_ref()
+                        .is_some_and(|store| matches!(store.channel(&open), Ok(None)))
+                    && let Some(next) = self.sidebar.entries.iter().find_map(|entry| match entry {
+                        Entry::Channel { id, .. } => Some(id.clone()),
+                        _ => None,
+                    })
+                {
+                    self.sidebar.selected = Some(next.clone());
+                    self.open_channel(&next);
+                    return;
+                }
                 // The counts are not the only thing the mode decides: a reply
                 // is a row in the channel under one and not under the other,
                 // so the conversation is replanned when it does change.
@@ -5251,6 +5270,14 @@ impl App {
                 kind: matterless_view::rail::Kind::Unread,
             },
         );
+        // A team the reader left is not one to stay on.
+        if self
+            .team
+            .as_ref()
+            .is_some_and(|team| !teams.iter().any(|tile| tile.id == *team))
+        {
+            self.team = None;
+        }
         // One team at a time starts on the one being read, or the first.
         let one = self.settings.teams == matterless_view::settings::Teams::One;
         let reading = self
@@ -13325,6 +13352,74 @@ mod tests {
     /// Leaving the open channel goes to the team's town square. The window
     /// stayed on the channel left, its row gone from the sidebar and nothing
     /// else changed.
+    /// Leaving a team takes it off the rail, and the window off its channel.
+    #[test]
+    fn a_team_left_leaves_the_rail() {
+        use matterless_view::live::Update;
+        let store = matterless_store::Store::open_in_memory().expect("a store");
+        let teams: Vec<matterless_core::model::Team> = ["t1", "t2"]
+            .iter()
+            .map(|id| {
+                serde_json::from_value(serde_json::json!({
+                    "id": id, "name": id, "display_name": id
+                }))
+                .expect("a team")
+            })
+            .collect();
+        store.upsert_teams(&teams).expect("stored");
+        let channels: Vec<matterless_core::model::Channel> = [("c1", "t1"), ("c2", "t2")]
+            .iter()
+            .map(|(id, team)| {
+                serde_json::from_value(serde_json::json!({
+                    "id": id, "team_id": team, "type": "O", "name": id,
+                    "display_name": id, "total_msg_count": 0, "total_msg_count_root": 0,
+                    "last_post_at": 0, "delete_at": 0
+                }))
+                .expect("a channel")
+            })
+            .collect();
+        store.upsert_channels(&channels).expect("stored");
+        let members: Vec<matterless_core::model::ChannelMember> = ["c1", "c2"]
+            .iter()
+            .map(|id| matterless_core::model::ChannelMember {
+                channel_id: id.to_string(),
+                user_id: "me".into(),
+                last_viewed_at: 0,
+                msg_count: 0,
+                msg_count_root: 0,
+                mention_count: 0,
+                mention_count_root: 0,
+                notify_props: Default::default(),
+            })
+            .collect();
+        store.upsert_channel_members(&members).expect("stored");
+        let store = std::sync::Arc::new(store);
+        let mut app = App::over(
+            Some(std::sync::Arc::clone(&store)),
+            "me".to_string(),
+            Some("c2".to_string()),
+        );
+        app.relayout();
+        app.rebuild_sidebar();
+        let on_rail = |app: &App| -> Vec<String> {
+            app.rail
+                .teams
+                .iter()
+                .filter(|tile| tile.kind == matterless_view::rail::Kind::Team)
+                .map(|tile| tile.id.clone())
+                .collect()
+        };
+        assert_eq!(on_rail(&app), ["t1", "t2"]);
+
+        store
+            .forget_teams_except(&["t1".to_string()])
+            .expect("forgotten");
+        app.apply(Update::Membership(app.threads));
+
+        assert_eq!(on_rail(&app), ["t1"]);
+        assert_eq!(app.sidebar.selected.as_deref(), Some("c1"));
+    }
+
     #[test]
     fn leaving_the_open_channel_goes_to_the_town_square() {
         use matterless_view::header;

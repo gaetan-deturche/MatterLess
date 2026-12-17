@@ -2463,7 +2463,10 @@ async fn run(
                                     _ => None,
                                 })
                                 .collect();
-                            if !asked.is_empty() {
+                            let teams_changed = deltas
+                                .iter()
+                                .any(|delta| matches!(delta, Delta::TeamsChanged { .. }));
+                            if !asked.is_empty() || teams_changed {
                                 let me_id = context.me.id.clone();
                                 match membership(&rest, engine.store(), &me_id).await {
                                     Ok((_, mode)) => {
@@ -4821,6 +4824,17 @@ async fn membership(
     me_id: &str,
 ) -> matterless_core::Result<(usize, ThreadMode)> {
     let teams = rest.my_teams().await?;
+    // Teams the reader left, with their channels. Never on an empty answer:
+    // nobody signed in to a server is in no team, and wiping every channel
+    // on one odd reply would cost the whole history.
+    if !teams.is_empty() {
+        let kept: Vec<String> = teams.iter().map(|team| team.id.clone()).collect();
+        match store.forget_teams_except(&kept) {
+            Ok(gone) if !gone.is_empty() => println!("left {}", gone.join(", ")),
+            Ok(_) => {}
+            Err(error) => eprintln!("forgetting the teams left: {error}"),
+        }
+    }
     let mut channels = Vec::new();
     let mut abouts = Vec::new();
     let mut members = Vec::new();

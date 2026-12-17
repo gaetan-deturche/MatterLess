@@ -1542,6 +1542,45 @@ fn a_channel_moves_between_categories_at_once() {
     );
 }
 
+/// A team the reader left goes from the rail with its channels; their direct
+/// messages belong to no team and stay.
+#[test]
+fn a_team_left_is_forgotten_with_its_channels() {
+    let store = store();
+    let team = |id: &str| matterless_core::model::Team {
+        id: id.into(),
+        name: id.into(),
+        display_name: id.into(),
+    };
+    store.upsert_teams(&[team("t1"), team("t2")]).unwrap();
+    let channel = |id: &str, team_id: &str| -> Channel {
+        serde_json::from_value(serde_json::json!({
+            "id": id, "team_id": team_id, "type": if team_id.is_empty() { "D" } else { "O" },
+            "name": id, "display_name": id, "total_msg_count": 0, "total_msg_count_root": 0,
+            "last_post_at": 0, "delete_at": 0
+        }))
+        .unwrap()
+    };
+    store
+        .upsert_channels(&[channel("c1", "t1"), channel("c2", "t2"), channel("dm", "")])
+        .unwrap();
+    store
+        .upsert_sidebar(
+            "t2",
+            &[category("b", "t2", "channels", "Channels", 10, "", &["c2"])],
+        )
+        .unwrap();
+
+    let gone = store.forget_teams_except(&["t1".to_string()]).unwrap();
+
+    assert_eq!(gone, vec!["t2".to_string()]);
+    let teams: Vec<String> = store.teams().unwrap().into_iter().map(|t| t.id).collect();
+    assert_eq!(teams, vec!["t1".to_string()]);
+    assert!(store.channel("c2").unwrap().is_none());
+    assert!(store.channel("c1").unwrap().is_some());
+    assert!(store.channel("dm").unwrap().is_some());
+}
+
 /// Each team is stored on its own, so refreshing one cannot drop the other's.
 #[test]
 fn teams_do_not_overwrite_each_other() {
