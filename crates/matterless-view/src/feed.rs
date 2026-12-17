@@ -198,6 +198,123 @@ pub fn watermark(held: Option<i64>, seen: i64, looking: bool) -> i64 {
 /// rather than reading it here, because opening a channel marks it read and
 /// moves the watermark to the newest post: read afresh, it would always be the
 /// end of the conversation and the divider would never appear.
+/// Links still to be looked up, as `(url, youtube)`: noted while posts are
+/// planned, and taken by the window, which asks for them.
+static WANTED: std::sync::Mutex<Vec<(String, bool)>> = std::sync::Mutex::new(Vec::new());
+
+/// The links noted since the last time this was asked.
+pub fn wanted_links() -> Vec<(String, bool)> {
+    std::mem::take(&mut *WANTED.lock().unwrap_or_else(|held| held.into_inner()))
+}
+
+/// Every https address a message's words hold.
+pub fn links_in(message: &str) -> Vec<String> {
+    let mut found: Vec<String> = Vec::new();
+    for word in message.split(|c: char| c.is_whitespace() || "()<>[]".contains(c)) {
+        let Some(at) = word.find("https://") else {
+            continue;
+        };
+        let link = word[at..].trim_end_matches(|c: char| ".,;:!?'\"*_".contains(c));
+        if link.len() > "https://".len() && !found.iter().any(|seen| seen == link) {
+            found.push(link.to_string());
+        }
+    }
+    found
+}
+
+/// Whether an address names a picture, by the end of its path.
+pub fn is_picture_link(url: &str) -> bool {
+    let Some(path) = url
+        .strip_prefix("https://")
+        .map(|rest| rest.split(['?', '#']).next().unwrap_or(rest))
+    else {
+        return false;
+    };
+    let path = path.to_ascii_lowercase();
+    [".png", ".jpg", ".jpeg", ".gif", ".webp"]
+        .iter()
+        .any(|end| path.ends_with(end))
+}
+
+/// What the server left out of these posts, filled in from what this window
+/// looked up: a card for a YouTube link, and the size of a picture linked by
+/// its address, which is what lets the row make room for it. A link not yet
+/// looked up is noted for the window to ask about.
+pub fn fill_links(store: &Store, posts: &mut [matterless_core::model::Post]) {
+    let links: Vec<Vec<String>> = posts.iter().map(|post| links_in(&post.message)).collect();
+    let every: Vec<String> = links.iter().flatten().cloned().collect();
+    if every.is_empty() {
+        return;
+    }
+    let known = store.link_previews(&every).unwrap_or_default();
+    let mut wanted = Vec::new();
+    for (post, links) in posts.iter_mut().zip(links) {
+        let removed = post
+            .props
+            .get(matterless_render::REMOVE_LINK_PREVIEW)
+            .and_then(|value| value.as_str())
+            == Some("true");
+        for url in links {
+            let found = known.get(&url);
+            if let Some(video) = crate::youtube::video_of(&url) {
+                let carded = post
+                    .metadata
+                    .embeds
+                    .iter()
+                    .any(|embed| embed.embed_type == "opengraph" && embed.url == url);
+                if carded || removed {
+                    continue;
+                }
+                if found.is_none() {
+                    wanted.push((url.clone(), true));
+                }
+                let title = found
+                    .map(|found| found.title.clone())
+                    .filter(|title| !title.is_empty())
+                    .unwrap_or_else(|| "YouTube".to_string());
+                let author = found.map(|found| found.author.clone()).unwrap_or_default();
+                // The thumbnail is at an address the id alone gives.
+                let thumbnail = format!("https://i.ytimg.com/vi/{}/mqdefault.jpg", video.id);
+                post.metadata.embeds.push(matterless_core::model::Embed {
+                    embed_type: "opengraph".to_string(),
+                    url: url.clone(),
+                    data: serde_json::json!({
+                        "title": title,
+                        "description": author,
+                        "site_name": "YouTube",
+                        "images": [{ "secure_url": thumbnail, "width": 320, "height": 180 }],
+                    }),
+                });
+            } else if found.is_some_and(|found| found.failed) {
+                // Gone since the server measured it: no room for it.
+                post.metadata.images.remove(&url);
+            } else if is_picture_link(&url) && !post.metadata.images.contains_key(&url) {
+                match found {
+                    Some(found) if found.width > 0 && found.height > 0 => {
+                        post.metadata.images.insert(
+                            url.clone(),
+                            matterless_core::model::ImageMeta {
+                                width: found.width,
+                                height: found.height,
+                                format: found.format.clone(),
+                                frame_count: 0,
+                            },
+                        );
+                    }
+                    Some(_) => {}
+                    None => wanted.push((url.clone(), false)),
+                }
+            }
+        }
+    }
+    if !wanted.is_empty() {
+        WANTED
+            .lock()
+            .unwrap_or_else(|held| held.into_inner())
+            .extend(wanted);
+    }
+}
+
 pub fn rows_of(
     store: &Store,
     channel_id: &str,
@@ -209,6 +326,7 @@ pub fn rows_of(
     let mut posts = store
         .channel_page(channel_id, None, depth)
         .map_err(|error| format!("read {channel_id}: {error}"))?;
+    fill_links(store, &mut posts);
     let mut authors: Vec<String> = posts
         .iter()
         .map(|post| post.user_id.clone())
@@ -553,6 +671,129 @@ mod tests {
     use super::*;
     use matterless_render::{PostRow, ReactionSummary};
     use std::sync::Arc;
+
+    fn linking(id: &str, message: &str) -> matterless_core::model::Post {
+        serde_json::from_value(serde_json::json!({
+            "id": id, "channel_id": "c1", "user_id": "u1", "root_id": "",
+            "create_at": 1000, "update_at": 1000, "message": message
+        }))
+        .expect("a post")
+    }
+
+    /// The addresses in a message, as typed: in brackets, in a markdown link,
+    /// at the end of a sentence.
+    #[test]
+    fn the_links_in_a_message_are_found() {
+        assert_eq!(
+            links_in("see https://youtu.be/abc. and [x](https://a.b/c.png) (https://d.e/f)"),
+            ["https://youtu.be/abc", "https://a.b/c.png", "https://d.e/f"]
+        );
+        assert!(links_in("http://not.secure/x.png and nothing").is_empty());
+        assert!(is_picture_link(
+            "https://media0.giphy.com/media/x/200.gif?cid=1"
+        ));
+        assert!(is_picture_link("https://cdn.example.com/Shot.JPG"));
+        assert!(!is_picture_link("https://example.com/page"));
+        assert!(!is_picture_link("http://example.com/a.png"));
+    }
+
+    /// A YouTube link the server left without a card gets one at once, titled
+    /// once its title is known; a picture linked by its address gets its size
+    /// once measured; and a link that could not be read is not asked again.
+    #[test]
+    fn links_the_server_left_without_a_card_are_filled_in() {
+        let store = Store::open_in_memory().expect("a store");
+        let video = "https://www.youtube.com/watch?v=dQw4w9WgXcQ";
+        let picture = "https://media0.giphy.com/media/x/200.gif";
+        let gone = "https://example.com/gone.png";
+        let _ = wanted_links();
+        let mut posts = vec![linking("p1", &format!("{video} and {picture} and {gone}"))];
+        fill_links(&store, &mut posts);
+        let card = &posts[0].metadata.embeds[0];
+        assert_eq!(
+            (card.embed_type.as_str(), card.url.as_str()),
+            ("opengraph", video)
+        );
+        assert_eq!(card.data["title"], "YouTube");
+        assert_eq!(
+            card.data["images"][0]["secure_url"],
+            "https://i.ytimg.com/vi/dQw4w9WgXcQ/mqdefault.jpg"
+        );
+        assert!(
+            posts[0].metadata.images.is_empty(),
+            "measured before it was looked up"
+        );
+        // Only this test's: the queue is shared with any test that plans.
+        let ours = |url: &str| [video, picture, gone].contains(&url);
+        let mut asked: Vec<(String, bool)> = wanted_links()
+            .into_iter()
+            .filter(|(url, _)| ours(url))
+            .collect();
+        asked.sort();
+        assert_eq!(
+            asked,
+            [
+                (gone.to_string(), false),
+                (picture.to_string(), false),
+                (video.to_string(), true)
+            ]
+        );
+
+        for (url, title, size, failed) in [
+            (video, "Never Gonna", (0, 0), false),
+            (picture, "", (200, 150), false),
+            (gone, "", (0, 0), true),
+        ] {
+            store
+                .keep_link_preview(&matterless_store::LinkPreview {
+                    url: url.to_string(),
+                    title: title.to_string(),
+                    author: "Rick".to_string(),
+                    width: size.0,
+                    height: size.1,
+                    format: "gif".to_string(),
+                    failed,
+                })
+                .expect("kept");
+        }
+        let mut posts = vec![linking("p1", &format!("{video} and {picture} and {gone}"))];
+        // Measured by the server when it was posted, and gone since.
+        posts[0].metadata.images.insert(
+            gone.to_string(),
+            matterless_core::model::ImageMeta {
+                width: 10,
+                height: 10,
+                format: "png".into(),
+                frame_count: 0,
+            },
+        );
+        fill_links(&store, &mut posts);
+        assert_eq!(posts[0].metadata.embeds[0].data["title"], "Never Gonna");
+        assert_eq!(
+            posts[0]
+                .metadata
+                .images
+                .get(picture)
+                .map(|meta| (meta.width, meta.height)),
+            Some((200, 150))
+        );
+        assert!(!posts[0].metadata.images.contains_key(gone));
+        assert!(
+            !wanted_links().iter().any(|(url, _)| ours(url)),
+            "asked again for what is known"
+        );
+    }
+
+    /// A card its author took away stays away.
+    #[test]
+    fn a_removed_card_is_not_put_back() {
+        let store = Store::open_in_memory().expect("a store");
+        let mut post = linking("p1", "https://youtu.be/dQw4w9WgXcQ");
+        post.props = serde_json::json!({ "remove_link_preview": "true" });
+        let mut posts = vec![post];
+        fill_links(&store, &mut posts);
+        assert!(posts[0].metadata.embeds.is_empty());
+    }
 
     #[test]
     fn a_link_to_a_message_on_this_server_names_it() {

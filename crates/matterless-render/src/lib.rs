@@ -511,10 +511,14 @@ fn linked_pictures(nodes: &[markdown::Node], post: &Post) -> Vec<FileRef> {
         for node in nodes {
             match node {
                 markdown::Node::Image { url, alt } => into.push((url, alt)),
+                // A plain link to a picture is drawn too, its words kept.
+                markdown::Node::Link { href, children } => {
+                    into.push((href, ""));
+                    walk(children, into);
+                }
                 markdown::Node::Emphasis { children }
                 | markdown::Node::Strong { children }
                 | markdown::Node::Strike { children }
-                | markdown::Node::Link { children, .. }
                 | markdown::Node::Paragraph { children }
                 | markdown::Node::Heading { children, .. }
                 | markdown::Node::Blockquote { children } => walk(children, into),

@@ -56,6 +56,21 @@ pub struct PostOutcome {
 ///
 /// A tuple until the files joined it, which is the point at which a row with
 /// three different things in it stops reading as one.
+/// What a link the server left without a card turned out to be.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LinkPreview {
+    pub url: String,
+    /// A YouTube video's title and channel.
+    pub title: String,
+    pub author: String,
+    /// A linked picture's size and kind.
+    pub width: i32,
+    pub height: i32,
+    pub format: String,
+    /// It could not be read, and is not asked for again.
+    pub failed: bool,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Draft {
     pub conversation: String,
@@ -1298,6 +1313,61 @@ impl Store {
         }
         transaction.commit()?;
         Ok(())
+    }
+
+    /// Keeps what a link turned out to be.
+    pub fn keep_link_preview(&self, preview: &LinkPreview) -> Result<()> {
+        let connection = self.lock();
+        connection.execute(
+            "INSERT INTO link_previews (url, title, author, width, height, format, failed)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(url) DO UPDATE SET title = excluded.title, author = excluded.author,
+                width = excluded.width, height = excluded.height,
+                format = excluded.format, failed = excluded.failed",
+            params![
+                preview.url,
+                preview.title,
+                preview.author,
+                preview.width,
+                preview.height,
+                preview.format,
+                preview.failed,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// What is known about these links, by URL; a link never looked up is
+    /// absent.
+    pub fn link_previews(
+        &self,
+        urls: &[String],
+    ) -> Result<std::collections::HashMap<String, LinkPreview>> {
+        let connection = self.lock();
+        let mut statement = connection.prepare_cached(
+            "SELECT url, title, author, width, height, format, failed
+             FROM link_previews WHERE url = ?1",
+        )?;
+        let mut found = std::collections::HashMap::new();
+        for url in urls {
+            let row = statement
+                .query_row([url], |row| {
+                    Ok(LinkPreview {
+                        url: row.get(0)?,
+                        title: row.get(1)?,
+                        author: row.get(2)?,
+                        width: row.get(3)?,
+                        height: row.get(4)?,
+                        format: row.get(5)?,
+                        failed: row.get(6)?,
+                    })
+                })
+                .optional()?;
+            if let Some(row) = row {
+                found.insert(url.clone(), row);
+            }
+        }
+        Ok(found)
     }
 
     // ----------------------------------------------------------- reactions

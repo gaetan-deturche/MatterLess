@@ -37,6 +37,8 @@ pub enum Update {
     },
     /// A command answered with somewhere to go.
     Goto { href: String },
+    /// A link the server left without a card has been looked up.
+    Linked,
     /// The server could not be reached, and is tried again in `again_in`.
     Unreachable {
         again_in: std::time::Duration,
@@ -403,6 +405,9 @@ pub enum Ask {
     Join { channel_id: String },
     /// The slash commands a team offers, for the list typing `/` opens.
     Commands { team_id: String },
+    /// Looks up a link the server left without a card: a YouTube video's
+    /// title, or a linked picture's size.
+    Link { url: String, youtube: bool },
     /// Runs a slash command where it was typed.
     Command {
         channel_id: String,
@@ -1495,6 +1500,16 @@ async fn run(
                             Err(error) => eprintln!("setting a reminder: {error}"),
                         }
                     }
+                    Ask::Link { url, youtube } => {
+                        let (rest, store, wake) = (rest.clone(), Arc::clone(&kept), wake.clone());
+                        tokio::spawn(async move {
+                            let preview = look_up_link(&rest, &url, youtube).await;
+                            match store.keep_link_preview(&preview) {
+                                Ok(()) => wake.wake(Update::Linked),
+                                Err(error) => eprintln!("keeping what {url} is: {error}"),
+                            }
+                        });
+                    }
                     Ask::Commands { team_id } => match rest.slash_commands(&team_id).await {
                         Ok(commands) => wake.wake(Update::Commands { team_id, commands }),
                         Err(error) => eprintln!("listing commands for {team_id}: {error}"),
@@ -2271,6 +2286,7 @@ async fn run(
                         let wake = wake.clone();
                         let pictures = pictures.clone();
                         let fetching = fetching.clone();
+                        let store = Arc::clone(&kept);
                         tokio::spawn(async move {
                             // Still read here, as well as on the shelf: a
                             // fetch asked for from anywhere else, or one the
@@ -2303,6 +2319,19 @@ async fn run(
                                         take_in(&key, &bytes, &kind, width, height, shown, pictures.as_deref(), &wake)
                                     })
                                     .await;
+                                }
+                                // A picture linked from elsewhere that is gone --
+                                // an expired Discord link -- is noted, so its
+                                // message stops keeping room for it.
+                                Ok(None) if route.starts_with("https://") => {
+                                    let gone = matterless_store::LinkPreview {
+                                        url: route.clone(),
+                                        failed: true,
+                                        ..Default::default()
+                                    };
+                                    if store.keep_link_preview(&gone).is_ok() {
+                                        wake.wake(Update::Linked);
+                                    }
                                 }
                                 // A person with no picture is not an error, and
                                 // a silent gap is the right drawing for one.
@@ -4607,6 +4636,54 @@ async fn around_quoted(rest: &RestClient, channel_id: &str, post_id: &str) -> Ve
 
 /// Keeps a channel's messages for reading before it is joined, and learns
 /// who wrote them.
+/// What a link turned out to be: a video's title and channel, or a picture's
+/// size. Marked failed when it could not be read, so it is not asked again.
+async fn look_up_link(
+    rest: &RestClient,
+    url: &str,
+    youtube: bool,
+) -> matterless_store::LinkPreview {
+    let mut preview = matterless_store::LinkPreview {
+        url: url.to_string(),
+        failed: true,
+        ..Default::default()
+    };
+    if youtube {
+        match rest.youtube_oembed(url).await {
+            Ok(Some((title, author))) => {
+                preview.title = title;
+                preview.author = author;
+                preview.failed = false;
+            }
+            Ok(None) => println!("youtube knows no video at a link"),
+            Err(error) => eprintln!("asking youtube about a link: {error}"),
+        }
+        return preview;
+    }
+    match rest.fetch_outside(url, LINKED_BYTES).await {
+        Ok(Some((bytes, _))) => {
+            let reader =
+                image::ImageReader::new(std::io::Cursor::new(&bytes)).with_guessed_format();
+            if let Ok(reader) = reader {
+                let format = reader
+                    .format()
+                    .and_then(|format| format.extensions_str().first().copied())
+                    .unwrap_or_default()
+                    .to_string();
+                if let Ok((width, height)) = reader.into_dimensions() {
+                    preview.width = width as i32;
+                    preview.height = height as i32;
+                    preview.format = format;
+                    preview.failed = false;
+                }
+            }
+        }
+        Ok(None) => println!("a linked picture is gone"),
+        Err(error) => eprintln!("measuring a linked picture: {error}"),
+    }
+    preview
+}
+
 /// A line in the conversation only this reader sees, as the server's own
 /// ephemeral answers are: why a command could not run.
 fn said_only_to_me(

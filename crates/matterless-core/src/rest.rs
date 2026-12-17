@@ -945,6 +945,36 @@ impl RestClient {
         Ok(())
     }
 
+    /// A YouTube video's title and channel, from YouTube's own oEmbed
+    /// service, without the session. `None` for a video it does not know.
+    pub async fn youtube_oembed(&self, video_url: &str) -> Result<Option<(String, String)>> {
+        let asked = Url::parse_with_params(
+            "https://www.youtube.com/oembed",
+            &[("url", video_url), ("format", "json")],
+        )?;
+        let response = self.http.get(asked).send().await?;
+        if matches!(
+            response.status(),
+            StatusCode::NOT_FOUND | StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
+        ) {
+            return Ok(None);
+        }
+        if !response.status().is_success() {
+            return Err(Error::Protocol(format!(
+                "oembed {video_url}: {}",
+                response.status()
+            )));
+        }
+        let said: serde_json::Value = response.json().await?;
+        let text = |key: &str| {
+            said.get(key)
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default()
+                .to_string()
+        };
+        Ok(Some((text("title"), text("author_name"))))
+    }
+
     /// The slash commands this team offers, built-in, plugin and custom.
     pub async fn slash_commands(&self, team_id: &str) -> Result<Vec<SlashCommand>> {
         self.get(&format!("/teams/{team_id}/commands/autocomplete"))

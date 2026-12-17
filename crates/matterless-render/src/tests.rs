@@ -2027,6 +2027,35 @@ fn a_deleted_message_is_not_quoted() {
     assert!(post.previews.is_empty(), "a tombstone is not a preview");
 }
 
+/// A plain link to a picture is drawn below the words, which keep the link:
+/// a Discord or Steam picture pasted as its address showed only the address.
+#[test]
+fn a_plain_link_to_a_picture_is_drawn() {
+    let url = "https://media.discordapp.net/attachments/1/2/shot.png?ex=1";
+    let mut carrier = post("p1", "u1", 1_000);
+    carrier.message = format!("look {url}");
+    carrier.metadata.images.insert(
+        url.to_string(),
+        matterless_core::model::ImageMeta {
+            width: 800,
+            height: 600,
+            format: "png".into(),
+            frame_count: 0,
+        },
+    );
+    let rows = plan_channel(&[carrier], &HashMap::new(), &options(ThreadMode::Flat));
+    let row = rows
+        .iter()
+        .find_map(|row| match row {
+            Row::Post { post } => Some(post),
+            _ => None,
+        })
+        .expect("a post row");
+    assert_eq!(row.files.len(), 1, "the picture is not drawn");
+    assert_eq!(row.files[0].id, url);
+    assert!(crate::markdown::plain_lines(&row.nodes).contains("look"));
+}
+
 /// What Mattermost's GIF picker posts: a markdown image the server measured.
 /// It is a picture on the post, and its alt text is not left in the prose --
 /// while the words before it stay.

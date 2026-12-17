@@ -2060,6 +2060,16 @@ impl App {
                     );
                 }
             }
+            // A card or a picture's size for a link on screen: drawn now.
+            Update::Linked => {
+                if let Some(open) = self.sidebar.selected.clone() {
+                    self.reread_channel(&open);
+                }
+                if let Some(root) = self.open_root() {
+                    self.reread_thread(&root);
+                }
+                self.redraw();
+            }
             Update::Commands { team_id, commands } => {
                 self.commands.insert(team_id, commands);
                 self.offer_names();
@@ -6325,6 +6335,14 @@ impl App {
     }
 
     fn want_faces(&mut self) {
+        // Links the server left without a card, noted while planning.
+        for (url, youtube) in matterless_view::feed::wanted_links() {
+            if let Some(link) = self.link.as_ref()
+                && self.asked.insert(format!("link-preview/{url}"))
+            {
+                link.send(matterless_view::live::Ask::Link { url, youtube });
+            }
+        }
         let Some(link) = self.link.as_ref() else {
             return;
         };
@@ -7129,7 +7147,7 @@ impl App {
         let Some(store) = self.store.as_ref() else {
             return;
         };
-        let Ok(Some(root)) = store.post(root_id) else {
+        let Ok(Some(mut root)) = store.post(root_id) else {
             eprintln!("thread {root_id}: no root in the local store");
             return;
         };
@@ -7153,7 +7171,9 @@ impl App {
                 channel_id: root.channel_id.clone(),
             });
         }
-        let replies = store.thread_replies(root_id).unwrap_or_default();
+        let mut replies = store.thread_replies(root_id).unwrap_or_default();
+        matterless_view::feed::fill_links(store, std::slice::from_mut(&mut root));
+        matterless_view::feed::fill_links(store, &mut replies);
         let mut people: Vec<String> = std::iter::once(root.user_id.clone())
             .chain(replies.iter().map(|reply| reply.user_id.clone()))
             .chain(matterless_render::reactors(std::slice::from_ref(&root)))

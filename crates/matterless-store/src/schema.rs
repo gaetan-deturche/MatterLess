@@ -113,7 +113,7 @@ UPDATE sync_state
    SET reached_beginning = 0, oldest_post_id = newest_post_id, synced_from = synced_to;
 ";
 
-pub const TARGET_VERSION: i64 = 16;
+pub const TARGET_VERSION: i64 = 18;
 
 // Migration 1 is frozen: the shell now keeps a real database with real history,
 // so every change gets its own step from here.
@@ -304,7 +304,8 @@ fn missing_columns(connection: &Connection) -> rusqlite::Result<Vec<String>> {
 }
 
 fn missing_tables(connection: &Connection) -> rusqlite::Result<Vec<String>> {
-    const REQUIRED: [&str; 16] = [
+    const REQUIRED: [&str; 17] = [
+        "link_previews",
         "row_heights",
         "settings",
         "drafts",
@@ -482,6 +483,21 @@ CREATE TABLE IF NOT EXISTS settings (
 );
 ";
 
+/// What a link the server left without a card turned out to be, looked up
+/// here: a YouTube video's title and channel, or a linked picture's size.
+/// `failed` keeps a link that could not be read from being asked again.
+const MIGRATION_18: &str = "
+CREATE TABLE IF NOT EXISTS link_previews (
+    url     TEXT PRIMARY KEY,
+    title   TEXT NOT NULL DEFAULT '',
+    author  TEXT NOT NULL DEFAULT '',
+    width   INTEGER NOT NULL DEFAULT 0,
+    height  INTEGER NOT NULL DEFAULT 0,
+    format  TEXT NOT NULL DEFAULT '',
+    failed  INTEGER NOT NULL DEFAULT 0
+);
+";
+
 fn migrate(connection: &Connection) -> rusqlite::Result<()> {
     let version: i64 = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
 
@@ -568,6 +584,9 @@ fn migrate(connection: &Connection) -> rusqlite::Result<()> {
     }
     if absent_columns.iter().any(|name| name == "users.props") {
         connection.execute_batch(MIGRATION_17)?;
+    }
+    if version < 18 || missing.iter().any(|name| name == "link_previews") {
+        connection.execute_batch(MIGRATION_18)?;
     }
     connection.pragma_update(None, "user_version", TARGET_VERSION)?;
     tracing::info!(from = version, to = TARGET_VERSION, "store migrated");
