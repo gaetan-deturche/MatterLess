@@ -2770,6 +2770,11 @@ impl App {
             // quoted card is, when the message is in the store; and a link to
             // one of its channels opens the channel, when the reader is in it.
             Press::Link(href) => {
+                // Played in the viewer, as its card is: a link with no card,
+                // or pressed on its words, left the app for the browser.
+                if let Some(video) = matterless_view::youtube::video_of(&href) {
+                    return self.watch(video, String::new());
+                }
                 if let Some((team, name)) =
                     matterless_view::feed::channel_linked(&self.server, &href)
                 {
@@ -13984,6 +13989,25 @@ mod tests {
             );
             assert_eq!(app.input.focus(), Some(super::THREAD_COMPOSER));
         }
+    }
+
+    /// A YouTube link pressed on its words plays in the viewer, as its card
+    /// does: a message whose link had no card sent the reader to the browser.
+    #[test]
+    fn a_youtube_link_plays_in_the_viewer() {
+        let mut app = window_with_two_threads();
+        app.press(
+            matterless_layout::row::Press::Link("https://youtu.be/dQw4w9WgXcQ".into()),
+            None,
+        );
+        assert!(app.viewer.open(), "the link left the app");
+        assert_eq!(
+            app.viewer
+                .current()
+                .and_then(|one| one.youtube.as_ref())
+                .map(|video| video.id.as_str()),
+            Some("dQw4w9WgXcQ")
+        );
     }
 
     /// Once the reader is in another thread, what they type is theirs to
