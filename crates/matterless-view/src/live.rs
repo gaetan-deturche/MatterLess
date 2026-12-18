@@ -5196,6 +5196,46 @@ fn encoded(value: &str) -> String {
 /// total, so more than this is answering a question nobody can see.
 const DISCOVERED: u32 = 10;
 
+/// A page of a team's channels, and how many pages browsing it reads at most.
+const PER_PAGE: u32 = 200;
+const JOIN_PAGES: u32 = 50;
+
+/// The channels a reader could join out of `channels`: not `held` already, and
+/// matching `wanted`. Browsing a team lists them all by name; a jump offers a
+/// few, saying what picking one does.
+fn joinable(
+    channels: Vec<matterless_core::rest::PublicChannel>,
+    wanted: &str,
+    held: impl Fn(&str) -> bool,
+    browsing: bool,
+) -> Vec<crate::switcher::Match> {
+    let mut found: Vec<crate::switcher::Match> = channels
+        .into_iter()
+        .filter(|channel| !held(&channel.id))
+        .filter(|channel| {
+            channel.display_name.to_lowercase().contains(wanted)
+                || channel.name.to_lowercase().contains(wanted)
+        })
+        .map(|channel| crate::switcher::Match {
+            id: channel.id,
+            label: match browsing {
+                true => channel.display_name,
+                false => format!("{} -- join", channel.display_name),
+            },
+            direct: false,
+            reach: crate::switcher::Reach::Join,
+            // A channel has no single face, whoever is in it.
+            face: None,
+        })
+        .collect();
+    if browsing {
+        found.sort_by_key(|one| one.label.to_lowercase());
+    } else {
+        found.truncate(DISCOVERED as usize);
+    }
+    found
+}
+
 /// What else a name could mean: channels not joined, and people not written to.
 ///
 /// The reader's own conversations are matched locally and instantly; this is
@@ -5215,35 +5255,28 @@ async fn discover(
         if only.is_some_and(|only| only != team.id) {
             continue;
         }
-        let channels = rest
-            .public_channels(&team.id, 0, 200)
-            .await
-            .unwrap_or_default();
-        for channel in channels {
-            // Already in it, so the sidebar match covers it.
-            if store.channel(&channel.id).ok().flatten().is_some() {
-                continue;
-            }
-            if !channel.display_name.to_lowercase().contains(&wanted)
-                && !channel.name.to_lowercase().contains(&wanted)
-            {
-                continue;
-            }
-            found.push(crate::switcher::Match {
-                id: channel.id,
-                // Joining is what the whole list is about when a team asked.
-                label: match only {
-                    Some(_) => channel.display_name,
-                    None => format!("{} -- join", channel.display_name),
-                },
-                direct: false,
-                reach: crate::switcher::Reach::Join,
-                // A channel has no single face, whoever is in it.
-                face: None,
-            });
-            if found.len() >= DISCOVERED as usize {
+        // Browsing a team reads every page of its channels; a jump needs one.
+        let pages = if only.is_some() { JOIN_PAGES } else { 1 };
+        let mut channels = Vec::new();
+        for page in 0..pages {
+            let got = rest
+                .public_channels(&team.id, page, PER_PAGE)
+                .await
+                .unwrap_or_default();
+            let last = got.len() < PER_PAGE as usize;
+            channels.extend(got);
+            if last {
                 break;
             }
+        }
+        found.extend(joinable(
+            channels,
+            &wanted,
+            |id| store.channel(id).ok().flatten().is_some(),
+            only.is_some(),
+        ));
+        if only.is_none() {
+            found.truncate(DISCOVERED as usize);
         }
     }
     // A channel to join is not a person.
@@ -5619,4 +5652,39 @@ fn keep(folder: &std::path::Path, name: &str, bytes: &[u8]) -> std::io::Result<s
     }
     std::fs::write(&path, bytes)?;
     Ok(path)
+}
+
+#[cfg(test)]
+mod joinable_tests {
+    use super::*;
+
+    fn channels(count: usize) -> Vec<matterless_core::rest::PublicChannel> {
+        (0..count)
+            .rev()
+            .map(|at| matterless_core::rest::PublicChannel {
+                id: format!("c{at}"),
+                name: format!("chan-{at:02}"),
+                display_name: format!("Chan {at:02}"),
+                purpose: String::new(),
+                channel_type: "O".into(),
+                delete_at: Default::default(),
+            })
+            .collect()
+    }
+
+    /// Browsing a team offers every channel not joined, by name; a jump offers
+    /// only a few. Capped at ten, browsing showed a team's first ten channels
+    /// and nothing else.
+    #[test]
+    fn browsing_a_team_offers_every_channel_by_name() {
+        let held = |id: &str| id == "c3";
+        let browsed = joinable(channels(40), "", held, true);
+        assert_eq!(browsed.len(), 39);
+        assert_eq!(browsed[0].label, "Chan 00");
+        assert_eq!(browsed[38].label, "Chan 39");
+        assert!(browsed.iter().all(|one| one.id != "c3"));
+        let jumped = joinable(channels(40), "chan", held, false);
+        assert_eq!(jumped.len(), DISCOVERED as usize);
+        assert!(jumped[0].label.ends_with(" -- join"));
+    }
 }

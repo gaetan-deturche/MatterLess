@@ -22,6 +22,9 @@ pub const NAME: &str = "switcher";
 /// How many matches are shown. Past this the reader should type another letter
 /// rather than read a longer list.
 const ROWS: usize = 8;
+/// How many rows the panel shows before the rest scroll. Only the join list
+/// holds more than `ROWS`: it is a team's every channel, for browsing.
+const SHOWN: usize = 12;
 const ROW: f32 = 30.0;
 const PADDING: f32 = 10.0;
 const WIDTH: f32 = 560.0;
@@ -203,6 +206,9 @@ pub struct Switcher {
     asked: Option<String>,
     /// Which row return would take.
     chosen: usize,
+    /// How far the rows are scrolled, in pixels.
+    scroll: f32,
+    bar: crate::scrollbar::Scrollbar,
 }
 
 impl Default for Switcher {
@@ -224,6 +230,8 @@ impl Switcher {
             offered: Vec::new(),
             asked: None,
             chosen: 0,
+            scroll: 0.0,
+            bar: crate::scrollbar::Scrollbar::default(),
         }
     }
 
@@ -239,6 +247,7 @@ impl Switcher {
         self.asked = None;
         self.query.clear(fonts);
         self.chosen = 0;
+        self.scroll = 0.0;
         self.found.clear();
         self.picked.clear();
         input.focus_on(NAME);
@@ -331,7 +340,7 @@ impl Switcher {
         let height = PADDING * 2.0
             + self.query.height()
             + self.picked_height()
-            + self.found.len() as f32 * ROW;
+            + self.shown(within) as f32 * ROW;
         let width = WIDTH.min(within.width - 40.0);
         Rect::new(
             within.x + (within.width - width) / 2.0,
@@ -339,6 +348,35 @@ impl Switcher {
             width,
             height,
         )
+    }
+
+    /// How many rows are on show at once, never more than the window has room
+    /// for below the panel's top.
+    fn shown(&self, within: Rect) -> usize {
+        let room = within.height
+            - 80.0
+            - 40.0
+            - PADDING * 2.0
+            - self.query.height()
+            - self.picked_height();
+        let room = (room / ROW).floor().max(1.0) as usize;
+        self.found.len().min(SHOWN).min(room)
+    }
+
+    /// What the rows scroll inside, so also what they are clipped to.
+    fn list(&self, within: Rect) -> Rect {
+        let panel = self.rect(within);
+        Rect::new(
+            panel.x,
+            panel.y + PADDING + self.query.height() + self.picked_height(),
+            panel.width,
+            self.shown(within) as f32 * ROW,
+        )
+    }
+
+    /// How far the rows can be scrolled before they run out.
+    fn reach(&self, within: Rect) -> f32 {
+        (self.found.len() as f32 * ROW - self.list(within).height).max(0.0)
     }
 
     /// Narrows the list to what the query matches.
@@ -399,13 +437,19 @@ impl Switcher {
         // Stable, so equal scores keep the sidebar's order rather than
         // shuffling as the reader types.
         scored.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
-        self.found = scored.into_iter().take(ROWS).map(|(_, one)| one).collect();
+        // Browsing a team's channels is the one list worth reading whole.
+        let most = if self.joining().is_some() {
+            usize::MAX
+        } else {
+            ROWS
+        };
+        self.found = scored.into_iter().take(most).map(|(_, one)| one).collect();
         // What the reader is already in comes first, always. Somewhere they
         // visit every day must never be pushed down the list by a channel they
         // have never opened.
         let held: std::collections::HashSet<&str> =
             self.found.iter().map(|one| one.id.as_str()).collect();
-        let room = ROWS.saturating_sub(self.found.len());
+        let room = most.saturating_sub(self.found.len());
         let extra: Vec<Match> = self
             .offered
             .iter()
@@ -456,12 +500,28 @@ impl Switcher {
         }
         // Moving the highlight before the field sees the keys: on one line a
         // caret has nowhere to go up or down to, so nothing is taken away.
+        let stepped = input.struck(Key::Down) || input.struck(Key::Up);
         if input.struck(Key::Down) && !self.found.is_empty() {
             self.chosen = (self.chosen + 1).min(self.found.len() - 1);
         }
         if input.struck(Key::Up) {
             self.chosen = self.chosen.saturating_sub(1);
         }
+        let list = self.list(within);
+        let reach = self.reach(within);
+        if let Some(scroll) = self.bar.react(NAME, input, list, self.scroll, reach) {
+            self.scroll = scroll;
+        } else if let Some((_, y)) = input.wheel_over(&self.boxes(within), |name| {
+            name != BACKDROP && name.starts_with("switcher/")
+        }) {
+            self.scroll -= y;
+        }
+        // Only when the arrows just moved it, or the wheel could never leave it.
+        if stepped {
+            let row = self.chosen as f32 * ROW;
+            self.scroll = self.scroll.clamp((row + ROW - list.height).max(0.0), row);
+        }
+        self.scroll = self.scroll.clamp(0.0, reach);
         // The pointer lights a row as the arrows do, and a click takes it as
         // return does; a click beside the panel puts it away.
         if let Some(at) = input.hovered().and_then(row_of)
@@ -486,6 +546,7 @@ impl Switcher {
         // return is how the field reports, and reporting clears it -- so by
         // the time it has, the list has already narrowed to nothing typed.
         let aiming = self.found.get(self.chosen).cloned();
+        let before = self.query.text();
         // Return arrives as the field reporting a message, which is the same
         // key meaning the same thing: this is the one I want.
         let entered = self
@@ -494,6 +555,10 @@ impl Switcher {
             .is_some_and(|text| !text.is_empty())
             || clicked_row.is_some();
         self.query.lay_out(fonts, panel.width);
+        // A new query is a new list, read from its top.
+        if self.query.text() != before {
+            self.scroll = 0.0;
+        }
         self.narrow(entries);
         if !self.asking.wants_several() {
             return entered.then_some(aiming).flatten().map(Chose::One);
@@ -571,6 +636,7 @@ impl Switcher {
     pub fn draw(
         &self,
         into: &mut Canvas<'_>,
+        input: &Input,
         within: Rect,
         presence: &std::collections::HashMap<String, String>,
         positions: &std::collections::HashMap<String, String>,
@@ -685,8 +751,19 @@ impl Switcher {
                 palette.faint,
             );
         }
+        let list = self.list(within);
+        let reach = self.reach(within);
+        // Rows clear of the bar when there is one, so no name runs under it.
+        let right = match self.bar.needed(reach) {
+            true => panel.right() - crate::scrollbar::TRACK,
+            false => panel.right(),
+        };
+        scene.clip_to(list.x, list.y, list.width, list.height);
         for (at, one) in self.found.iter().enumerate() {
             let y = self.row_rect(panel, at).y;
+            if y + ROW <= list.y || y >= list.bottom() {
+                continue;
+            }
             if at == self.chosen {
                 scene.fill(panel.x, y, panel.width, ROW, palette.ground);
             }
@@ -766,12 +843,26 @@ impl Switcher {
                     + GUTTER
                     + matterless_layout::extent_of(fonts, &one.label, f32::MAX, style).width
                     + 10.0;
-                let shown =
-                    matterless_layout::elided(fonts, position, panel.right() - PADDING - x, style);
+                let shown = matterless_layout::elided(fonts, position, right - PADDING - x, style);
                 let glyphs = painter.run(fonts, &shown, x, y + 6.0, Run::label(f32::MAX));
                 scene.glyphs(glyphs, palette.faint, palette.faint);
             }
         }
+        self.bar.draw(
+            &mut Canvas {
+                scene,
+                painter,
+                fonts,
+                palette,
+            },
+            NAME,
+            input,
+            list,
+            self.scroll,
+            reach,
+        );
+        // Back to the window, for the field the caller draws after this.
+        scene.clip_to(within.x, within.y, within.width, within.height);
     }
 
     /// Everything a press can land on, over the whole window: the backdrop
@@ -795,13 +886,31 @@ impl Switcher {
                 depth: 51,
             },
         ];
+        // Only what is on show, cut to the list: a row scrolled half out must
+        // not take a press meant for the field above it.
+        let list = self.list(within);
         for at in 0..self.found.len() {
+            let row = self.row_rect(panel, at);
+            let top = row.y.max(list.y);
+            let bottom = row.bottom().min(list.bottom());
+            if bottom <= top {
+                continue;
+            }
             placed.push(Placed {
                 name: row_name(at),
-                rect: self.row_rect(panel, at),
+                rect: Rect::new(row.x, top, row.width, bottom - top),
                 depth: 52,
             });
         }
+        placed.extend(
+            self.bar
+                .boxes(NAME, list, self.reach(within))
+                .into_iter()
+                .map(|mut one| {
+                    one.depth = 53;
+                    one
+                }),
+        );
         if let Some(go) = self.go_rect(panel) {
             placed.push(Placed {
                 name: GO.to_string(),
@@ -837,7 +946,8 @@ impl Switcher {
     }
 
     fn row_rect(&self, panel: Rect, at: usize) -> Rect {
-        let y = panel.y + PADDING + self.query.height() + self.picked_height() + at as f32 * ROW;
+        let y = panel.y + PADDING + self.query.height() + self.picked_height() + at as f32 * ROW
+            - self.scroll;
         Rect::new(panel.x, y, panel.width, ROW)
     }
 
@@ -896,6 +1006,7 @@ mod tests {
                 fonts: &mut fonts,
                 palette: &palette,
             },
+            &Input::default(),
             Rect::new(0.0, 0.0, 900.0, 700.0),
             &presence,
             &std::collections::HashMap::new(),
@@ -1180,6 +1291,68 @@ mod tests {
         }];
         switcher.narrow(&held);
         assert_eq!(switcher.found, vec![open]);
+    }
+
+    /// A team's channels are browsed, not recalled: all of them are listed,
+    /// and the ones past the panel's bottom are reached by the wheel and by
+    /// the arrows. Eight rows and no scroll left the rest undiscoverable.
+    #[test]
+    fn the_join_list_scrolls_to_every_channel() {
+        use super::*;
+        use matterless_ui::input::Event;
+        let mut fonts = Fonts::new();
+        let window = Rect::new(0.0, 0.0, 1000.0, 900.0);
+        let mut input = Input::default();
+        let mut switcher = Switcher::new();
+        switcher.show(&mut fonts, &mut input);
+        switcher.instead(Asking::Join("t1".into()));
+        switcher.to_ask();
+        let offered: Vec<Match> = (0..40)
+            .map(|at| Match {
+                id: format!("j{at}"),
+                label: format!("Channel {at:02}"),
+                direct: false,
+                reach: Reach::Join,
+                face: None,
+            })
+            .collect();
+        switcher.offer("", offered);
+        switcher.narrow(&[]);
+        assert_eq!(switcher.found.len(), 40, "the list was cut short");
+        let last = row_name(39);
+        let shown = |switcher: &Switcher| switcher.boxes(window).iter().any(|one| one.name == last);
+        assert!(!shown(&switcher), "forty rows fit without scrolling");
+
+        let list = switcher.list(window);
+        let mut wheel = Input::default();
+        wheel.focus_on(NAME);
+        wheel.apply(
+            Event::PointerMoved {
+                x: list.x + list.width / 2.0,
+                y: list.y + list.height / 2.0,
+            },
+            &switcher.boxes(window),
+        );
+        wheel.apply(Event::Wheel { x: 0.0, y: -5000.0 }, &switcher.boxes(window));
+        switcher.react(&mut fonts, &wheel, window, &mut String::new(), &[]);
+        assert!(shown(&switcher), "the wheel never reached the last channel");
+
+        // And back to the top, where the arrows walk down past the bottom.
+        switcher.scroll = 0.0;
+        for _ in 0..39 {
+            let mut down = Input::default();
+            down.focus_on(NAME);
+            down.apply(
+                Event::Key {
+                    key: Key::Down,
+                    down: true,
+                },
+                &[],
+            );
+            switcher.react(&mut fonts, &down, window, &mut String::new(), &[]);
+        }
+        assert_eq!(switcher.chosen, 39);
+        assert!(shown(&switcher), "the arrows chose a row nobody can see");
     }
 
     /// One list answers three questions, and it has to say which one it is on

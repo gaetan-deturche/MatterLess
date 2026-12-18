@@ -10759,6 +10759,7 @@ impl App {
             };
             self.switcher.draw(
                 &mut canvas,
+                &self.input,
                 window,
                 &self.presence,
                 &self.switcher_positions.1,
